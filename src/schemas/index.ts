@@ -70,6 +70,7 @@ export const configSchema = z
     profile: z.enum(PROFILE_TIERS).default('standard'),
     retentionDays: z.number().int().positive().default(14),
     maxLogEntries: z.number().int().positive().default(50),
+    injectionBudgetTokens: z.number().int().positive().max(4000).default(550),
     /** `auto`: agent memory writes are active immediately. `review`: they land as `proposed` for human approval. */
     writes: z.enum(WRITE_MODES).default('auto'),
     authToken: z.string().optional(),

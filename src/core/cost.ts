@@ -3,6 +3,7 @@ import path from 'node:path';
 import { HOOK_COMMAND, HOOK_NAME } from './agent.js';
 import { loadConfig } from './config.js';
 import { requireInitialized } from './project.js';
+import { getActiveTaskState, renderTaskState } from './task-state.js';
 import { extractManagedBlock } from '../utils/managed.js';
 
 /** Rough estimate (~4 chars/token for English/code). Labelled as an estimate everywhere it is shown. */
@@ -14,12 +15,24 @@ export interface CostLine {
   note?: string;
 }
 
+export interface ContextMetrics {
+  assembledAt: string;
+  taskId?: string;
+  chars: number;
+  estimatedTokens: number;
+  evidenceRetrieved: number;
+  memoryRetrieved: number;
+  budgetTokens: number;
+}
+
 export interface CostReport {
   /** Sent on every agent turn. */
   alwaysOn: CostLine[];
   alwaysOnTotal: number;
   /** Only paid when the agent explicitly reads/calls it. */
   onDemand: CostLine[];
+  /** Last locally cached SessionStart context assembly metrics, when available. */
+  contextMetrics?: ContextMetrics;
   /** Problems that make Recall cost more than it should (fixed by re-running `recall init`). */
   warnings: string[];
 }
@@ -36,8 +49,11 @@ function read(file: string): string | null {
 export function costReport(start: string): CostReport {
   const p = requireInitialized(start);
   let agentFile = 'AGENTS.md';
+  let injectionBudgetTokens = 550;
   try {
-    agentFile = loadConfig(p.recallDir).agentFile;
+    const config = loadConfig(p.recallDir);
+    agentFile = config.agentFile;
+    injectionBudgetTokens = config.injectionBudgetTokens;
   } catch {
     /* surfaced by `recall doctor` */
   }
@@ -85,13 +101,36 @@ export function costReport(start: string): CostReport {
   if (skillText) onDemand.push({ source: 'skill body', tokens: estimateTokens(skillText) - estimateTokens(skillDesc), note: 'loaded when the agent picks the skill' });
   addFile('PASSPORT.md', 'non-volatile blueprint; read once per new chat');
   onDemand.push({ source: '`recall context` response', tokens: 400, note: 'hard cap' });
-  addFile('CURRENT_STATE.md', 'read only for continue/resume');
+  addFile('CURRENT_STATE.md', 'legacy checkpoint and file map');
   addFile('PROJECT_MAP.md', 'for humans; agents use `recall where`');
+  onDemand.push({ source: 'SessionStart context budget', tokens: injectionBudgetTokens, note: 'configured cap; set injectionBudgetTokens in .recall/config.json' });
+  const activeTask = getActiveTaskState(start);
+  if (activeTask) {
+    onDemand.push({
+      source: `active task handoff (${activeTask.taskId})`,
+      tokens: estimateTokens(renderTaskState(activeTask, 700)),
+      note: `version ${activeTask.version}; evidence retrieved only for a matching query`,
+    });
+  }
+
+  let contextMetrics: ContextMetrics | undefined;
+  const cachedInjection = read(path.join(p.recallDir, '.cache', 'injection-cache.json'));
+  if (cachedInjection) {
+    try {
+      const metrics = (JSON.parse(cachedInjection) as { metrics?: ContextMetrics }).metrics;
+      if (metrics && typeof metrics.chars === 'number' && typeof metrics.estimatedTokens === 'number') {
+        contextMetrics = metrics;
+      }
+    } catch {
+      // Cache metrics are advisory and may be absent or corrupt.
+    }
+  }
 
   return {
     alwaysOn,
     alwaysOnTotal: alwaysOn.reduce((s, l) => s + l.tokens, 0),
     onDemand,
+    ...(contextMetrics ? { contextMetrics } : {}),
     warnings,
   };
 }

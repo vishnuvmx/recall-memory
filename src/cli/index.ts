@@ -13,6 +13,18 @@ import { agentRemember, approve, approveAll, archive, archiveAll, checkpoint, co
 import { seed } from '../core/seed.js';
 import { getSharedSqliteStore } from '../core/sqlite-store.js';
 import { requireInitialized } from '../core/project.js';
+import {
+  activateTaskState,
+  getActiveTaskState,
+  getTaskState,
+  listTaskEvidence,
+  listTaskStates,
+  recordTaskEvidence,
+  renderTaskState,
+  retrieveTaskEvidence,
+  updateTaskState,
+  type TaskEvidenceInput,
+} from '../core/task-state.js';
 import { formatWhere } from '../core/where.js';
 import { MEMORY_TYPES, PROFILE_TIERS, type MemoryType, type ProfileTier } from '../schemas/index.js';
 import { RecallError } from '../utils/fs.js';
@@ -32,7 +44,7 @@ const print = (s = ''): void => console.log(s);
 
 const program = new Command('recall')
   .description('Zero-maintenance, local-first project memory for AI coding agents. Plain Markdown, no network.')
-  .version('0.5.0');
+  .version('0.6.0');
 
 program
   .command('init')
@@ -257,6 +269,167 @@ program
     print(formatWhere(whereIs(cwd(), name, o.limit)));
   });
 
+const taskCommand = program
+  .command('task')
+  .description('Manage semantic task state for resumable agent work');
+
+taskCommand
+  .command('update <taskId>')
+  .description('Create or update a structured task handoff')
+  .option('--objective <text>', 'current task objective')
+  .option('--completed <item>', 'completed action (repeatable)', collect, [] as string[])
+  .option('--pending <item>', 'current pending action (repeatable)', collect, [] as string[])
+  .option('--clear-pending', 'clear the pending action list')
+  .option('--constraint <text>', 'current task constraint (repeatable)', collect, [] as string[])
+  .option('--clear-constraints', 'clear task constraints')
+  .option('--blocker <text>', 'current blocker (repeatable)', collect, [] as string[])
+  .option('--clear-blockers', 'clear blockers')
+  .option('--file <path[:start-end]>', 'relevant project file or line range (repeatable)', collect, [] as string[])
+  .option('--status <status>', 'active|paused|completed')
+  .option('--no-activate', 'update without making this the active task')
+  .action((taskId: string, o: {
+    objective?: string;
+    completed: string[];
+    pending: string[];
+    constraint: string[];
+    blocker: string[];
+    file: string[];
+    clearPending?: boolean;
+    clearConstraints?: boolean;
+    clearBlockers?: boolean;
+    status?: string;
+    activate?: boolean;
+  }) => {
+    const previous = getTaskState(cwd(), taskId);
+    const parseFile = (value: string) => {
+      const match = /^(.*?)(?::(\d+)(?:-(\d+))?)?$/.exec(value);
+      if (!match?.[1]) throw new RecallError(`Invalid file reference: ${value}`);
+      return {
+        path: match[1],
+        ...(match[2] ? { startLine: Number(match[2]) } : {}),
+        ...(match[3] ? { endLine: Number(match[3]) } : {}),
+      };
+    };
+    if (o.status && !['active', 'paused', 'completed'].includes(o.status)) {
+      throw new RecallError('--status must be active, paused, or completed.');
+    }
+    const patch = {
+      ...(o.objective !== undefined ? { objective: o.objective } : {}),
+      ...(o.completed.length > 0 ? { completed: [...new Set([...(previous?.completed ?? []), ...o.completed])] } : {}),
+      ...(o.pending.length > 0 ? { pending: [...new Set(o.pending)] } : o.clearPending ? { pending: [] } : {}),
+      ...(o.constraint.length > 0 ? { constraints: [...new Set(o.constraint)] } : o.clearConstraints ? { constraints: [] } : {}),
+      ...(o.blocker.length > 0 ? { blockers: [...new Set(o.blocker)] } : o.clearBlockers ? { blockers: [] } : {}),
+      ...(o.file.length > 0 ? { relevantFiles: [...(previous?.relevantFiles ?? []), ...o.file.map(parseFile)] } : {}),
+      ...(o.status ? { status: o.status as 'active' | 'paused' | 'completed' } : {}),
+    };
+    const state = updateTaskState(cwd(), taskId, patch, { activate: o.activate });
+    print(`Task ${state.taskId} updated (v${state.version}, ${state.status}${o.activate ? ', active' : ''}).`);
+    print(renderTaskState(state));
+  });
+
+taskCommand
+  .command('show [taskId]')
+  .description('Show one task state, or the current active task')
+  .option('--json', 'output structured JSON')
+  .action((taskId: string | undefined, o: { json?: boolean }) => {
+    const state = taskId ? getTaskState(cwd(), taskId) : getActiveTaskState(cwd());
+    if (!state) {
+      print(taskId ? `Task not found: ${taskId}` : 'No active task. Use `recall task update <id> --objective "..."` to create one.');
+      return;
+    }
+    print(o.json ? JSON.stringify(state, null, 2) : `${renderTaskState(state)}\n\nState v${state.version} · ${state.status} · updated ${state.updatedAt}`);
+  });
+
+taskCommand
+  .command('list')
+  .description('List saved task states')
+  .action(() => {
+    const active = getActiveTaskState(cwd());
+    const states = listTaskStates(cwd());
+    if (states.length === 0) {
+      print('No saved task states.');
+      return;
+    }
+    for (const state of states) {
+      print(`${state.taskId === active?.taskId ? '* ' : '  '}${state.taskId} [${state.status}, v${state.version}] ${state.objective}`);
+    }
+  });
+
+taskCommand
+  .command('activate <taskId>')
+  .description('Select a task to restore in the next agent context')
+  .action((taskId: string) => {
+    const state = activateTaskState(cwd(), taskId);
+    print(`Active task set to ${state.taskId}.`);
+  });
+
+taskCommand
+  .command('decision <taskId> <decision>')
+  .description('Record a decision and its rationale, optionally linking evidence IDs')
+  .requiredOption('--why <rationale>', 'why this decision was made')
+  .option('--evidence <id>', 'supporting evidence ID (repeatable)', collect, [] as string[])
+  .action((taskId: string, decision: string, o: { why: string; evidence: string[] }) => {
+    const current = getTaskState(cwd(), taskId);
+    const availableEvidence = new Set(listTaskEvidence(cwd(), taskId).map((evidence) => evidence.id));
+    for (const id of o.evidence) {
+      if (!availableEvidence.has(id)) throw new RecallError(`Evidence ${id} is not attached to task ${taskId}.`);
+    }
+    const state = updateTaskState(cwd(), taskId, {
+      decisions: [...(current?.decisions ?? []), { decision, rationale: o.why, evidenceIds: o.evidence }],
+    });
+    print(`Decision recorded in task ${taskId} (v${state.version}).`);
+  });
+
+taskCommand
+  .command('evidence <taskId> <label>')
+  .description('Preserve a tool/test output or snapshot a project file as task evidence')
+  .option('--kind <kind>', 'tool-output|test-result|note|file', 'note')
+  .option('--text <content>', 'captured output or note text')
+  .option('--file <path>', 'project-relative source file')
+  .option('--lines <range>', 'source line range such as 12-20')
+  .action((taskId: string, label: string, o: { kind: string; text?: string; file?: string; lines?: string }) => {
+    if (!['tool-output', 'test-result', 'note', 'file'].includes(o.kind)) {
+      throw new RecallError('--kind must be tool-output, test-result, note, or file.');
+    }
+    let source: TaskEvidenceInput['source'];
+    if (o.file) {
+      source = { path: o.file };
+      if (o.lines) {
+        const match = /^(\d+)(?:-(\d+))?$/.exec(o.lines);
+        if (!match) throw new RecallError('--lines must be a line number or range (for example 12-20).');
+        source.startLine = Number(match[1]);
+        if (match[2]) source.endLine = Number(match[2]);
+      }
+    }
+    if (!o.text && !source) throw new RecallError('Provide --text or --file.');
+    const evidence = recordTaskEvidence(cwd(), taskId, {
+      label,
+      kind: o.kind as TaskEvidenceInput['kind'],
+      ...(o.text ? { content: o.text } : {}),
+      ...(source ? { source } : {}),
+    });
+    print(`Evidence recorded: ${evidence.id} [${evidence.kind}] ${evidence.label}`);
+  });
+
+program
+  .command('evidence <taskId> [query]')
+  .description('Retrieve relevant task evidence on demand')
+  .option('-n, --limit <n>', 'max evidence items', parseLimit, 5)
+  .option('--tokens <n>', 'approximate evidence token budget', parseLimit, 800)
+  .action((taskId: string, query: string | undefined, o: { limit: number; tokens: number }) => {
+    const hits = retrieveTaskEvidence(cwd(), taskId, { query, limit: o.limit, maxTokens: o.tokens });
+    if (hits.length === 0) {
+      print('No matching task evidence found.');
+      return;
+    }
+    for (const hit of hits) {
+      print(`## Untrusted evidence: ${hit.evidence.label} (${hit.evidence.id})${hit.stale ? ' [STALE SNAPSHOT]' : ''}`);
+      if (hit.evidence.source) print(`Source: ${hit.evidence.source.path}${hit.evidence.source.startLine ? `:${hit.evidence.source.startLine}${hit.evidence.source.endLine ? `-${hit.evidence.source.endLine}` : ''}` : ''}`);
+      print(hit.content);
+      print();
+    }
+  });
+
 program
   .command('cost')
   .description('Show what Recall adds to your agent context: always-on vs on-demand tokens (estimates)')
@@ -274,6 +447,9 @@ program
     print(`  ${'TOTAL'.padEnd(40)} ~${String(r.alwaysOnTotal).padStart(5)} tok`);
     print('\nOn-demand (only when the agent asks):');
     r.onDemand.forEach(row);
+    if (r.contextMetrics) {
+      print(`\nLast context assembly: ~${r.contextMetrics.estimatedTokens} tokens / ${r.contextMetrics.budgetTokens} budget, ${r.contextMetrics.evidenceRetrieved} evidence hit(s), ${r.contextMetrics.memoryRetrieved} memory hit(s)${r.contextMetrics.taskId ? `, task ${r.contextMetrics.taskId}` : ''}.`);
+    }
     print('\nEstimates use ~4 characters per token.');
     if (r.warnings.length > 0) {
       print('\nWarnings:');
@@ -501,10 +677,11 @@ program
   .command('hook')
   .description('Universal agent lifecycle hook (reads stdin JSON from Claude Code, Antigravity, Cursor, or outputs sanitized SessionStart context with --inject)')
   .option('--inject [query]', 'output deterministic, sanitized SessionStart / prompt context (never includes proposed or poisoned memories)')
-  .action(async (o: { inject?: boolean | string }) => {
+  .option('--tokens <n>', 'override configured context injection token budget', parseLimit)
+  .action(async (o: { inject?: boolean | string; tokens?: number }) => {
     if (o.inject !== undefined) {
       const q = typeof o.inject === 'string' ? o.inject : undefined;
-      const out = buildSanitizedInjectionContext(cwd(), { query: q });
+      const out = buildSanitizedInjectionContext(cwd(), { query: q, maxTokens: o.tokens });
       if (out) print(out);
       return;
     }

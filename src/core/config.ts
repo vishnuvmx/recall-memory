@@ -14,6 +14,7 @@ export function defaultConfig(): RecallConfig {
     profile: 'standard',
     retentionDays: 14,
     maxLogEntries: 50,
+    injectionBudgetTokens: 550,
     writes: 'auto',
     tenantId: 'default',
     workspaceId: 'default',

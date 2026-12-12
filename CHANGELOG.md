@@ -2,6 +2,21 @@
 
 All notable changes to `@vishnuvmx/recall-memory` are documented in this file.
 
+## [0.6.0] - 2026-12-12
+
+### Added
+- **Semantic task state & evidence preservation (`src/core/task-state.ts`):** Versioned local task state under `.recall/sessions/tasks/<id>/state.json` tracking objectives, completed/pending actions, decisions with rationales and linked evidence IDs, constraints, blockers, relevant file ranges, and idempotent operation retries.
+- **On-demand evidence retrieval & staleness detection:** Stores redacted tool/test outputs and optional source file line-range snapshots separately from compact handoffs, detects stale file snapshots via SHA-256 fingerprints, and supports stem-aware weighted retrieval (`retrieveTaskEvidence`) plus handoff validation (`validateTaskHandoff`).
+- **Automatic lifecycle extraction & multi-conversation isolation:** `Stop` hooks automatically extract decisions, constraints, blockers, pending steps, and test outputs into isolated per-conversation task states using batched single-write updates (`recordTaskTurn`), while keeping idle Q&A turns at zero disk writes.
+- **CLI commands & context metrics:** Added `recall task` (`update`, `show`, `list`, `activate`, `decision`, `evidence`), `recall evidence <taskId> [query]`, configurable `injectionBudgetTokens` in `.recall/config.json`, and last-assembly context metrics in `recall cost`.
+- **Comparative handoff benchmark (dev-only):** Added `scripts/benchmark-handoff.js` (`bun run bench:handoff`) comparing Configurations A–E on input tokens, task continuation, decision recovery, evidence retrieval, and latency.
+
+### Changed
+- **Prompt-cache prefix ordering & deduplication:** `buildSanitizedInjectionContext()` now orders static project blueprint and active rules before volatile task state, deduplicates repeated lines, and enforces configured token budgets while keeping always-on overhead under 120 tokens (`115 / 120`).
+
+### Fixed
+- Guarded the `recall.db` cache reconstruction test on `node:sqlite` availability for Node 20.x CI compatibility.
+
 ## [0.5.0] - 2026-11-20
 
 ### Added

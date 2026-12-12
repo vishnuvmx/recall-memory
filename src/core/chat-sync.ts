@@ -15,6 +15,16 @@ import { PASSPORT_BLOCK_NAME, computeManifestStatKey, loadFingerprint, saveFinge
 import { findProject } from './project.js';
 import { agentRemember } from './service.js';
 import { computeMemoriesDigest, getSharedSqliteStore } from './sqlite-store.js';
+import {
+  extractTaskSemantics,
+  getActiveTaskState,
+  getTaskState,
+  recordTaskTurn,
+  renderTaskState,
+  retrieveTaskEvidence,
+  taskStateCacheFingerprintFromDir,
+  type TaskEvidenceInput,
+} from './task-state.js';
 import type { MemoryType, ProfileTier } from '../schemas/index.js';
 import { detectPromptInjection } from '../security/poisoning.js';
 import { findSecrets, redactSecrets } from '../security/secrets.js';
@@ -377,6 +387,10 @@ function humanizeModelName(raw?: string): string | undefined {
   return trimmed.slice(0, 48);
 }
 
+function taskIdForConversation(conversationId: string): string {
+  return `chat_${crypto.createHash('sha256').update(conversationId).digest('hex').slice(0, 32)}`;
+}
+
 /**
  * Incremental workspace & chat synchronization engine.
  * - Stages passively extracted chat insights safely as `proposed` (never auto-promoting uncertain chat text into active rules).
@@ -467,6 +481,116 @@ export function syncWorkspace(start: string, opts: SyncWorkspaceOptions = {}): S
     userPrompt || assistantReply
       ? extractWorkspaceFileReferences(root, `${userPrompt}\n${assistantReply}`)
       : [];
+
+  const extractedSemantics =
+    userPrompt || assistantReply
+      ? extractTaskSemantics(userPrompt, assistantReply)
+      : { completed: [], pending: [], decisions: [], constraints: [], blockers: [], hasSignal: false };
+
+  const hasMeaningfulTaskSignal =
+    modifiedFiles.length > 0 ||
+    referencedFiles.length > 0 ||
+    Boolean(opts.note?.trim()) ||
+    insightsSaved.length > 0 ||
+    extractedSemantics.hasSignal;
+
+  if (hasMeaningfulTaskSignal) {
+    const conversationTaskId = opts.conversationId ? taskIdForConversation(opts.conversationId) : undefined;
+    const conversationTask = conversationTaskId ? getTaskState(root, conversationTaskId) : null;
+    const activeTask = getActiveTaskState(root);
+    const activeIsExplicitManualTask = Boolean(activeTask && !activeTask.taskId.startsWith('chat_'));
+    const taskId =
+      conversationTask?.taskId ??
+      (activeIsExplicitManualTask ? activeTask?.taskId : undefined) ??
+      conversationTaskId ??
+      activeTask?.taskId;
+    const shouldActivate = !activeTask || (Boolean(conversationTaskId) && taskId === conversationTaskId && !activeIsExplicitManualTask);
+    if (taskId) {
+      const previousTask =
+        conversationTask?.taskId === taskId
+          ? conversationTask
+          : activeTask?.taskId === taskId
+            ? activeTask
+            : getTaskState(root, taskId);
+      const taskTurnId = crypto.createHash('sha256')
+        .update(`${taskId}\0${opts.conversationId ?? ''}\0${userPrompt}\0${assistantReply}\0${modifiedFiles.join(',')}\0${referencedFiles.join(',')}`)
+        .digest('hex');
+      const knownRefs = previousTask?.relevantFiles ?? [];
+      const candidateRefs = [
+        ...knownRefs,
+        ...modifiedFiles.map((file) => ({ path: file })),
+        ...referencedFiles.map((file) => ({ path: file })),
+      ];
+      const safeRefMap = new Map<string, (typeof candidateRefs)[number]>();
+      for (const ref of candidateRefs) {
+        try {
+          if (fs.statSync(path.resolve(root, ref.path)).isFile()) safeRefMap.set(ref.path, ref);
+        } catch {
+          // Deleted and unreadable paths remain in evidence snapshots, not active file references.
+        }
+      }
+      const safeRefs = [...safeRefMap.values()].slice(-30);
+
+      const mergedCompleted = [
+        ...(previousTask?.completed ?? []),
+        ...modifiedFiles.map((file) => `Updated ${file}`),
+        ...extractedSemantics.completed,
+      ].slice(-100);
+      const mergedPending =
+        extractedSemantics.pending.length > 0
+          ? [...(previousTask?.pending ?? []), ...extractedSemantics.pending].slice(-100)
+          : undefined;
+      const mergedConstraints =
+        extractedSemantics.constraints.length > 0
+          ? [...(previousTask?.constraints ?? []), ...extractedSemantics.constraints].slice(-100)
+          : undefined;
+      const mergedBlockers =
+        extractedSemantics.blockers.length > 0
+          ? [...(previousTask?.blockers ?? []), ...extractedSemantics.blockers].slice(-100)
+          : undefined;
+
+      const evidenceInputs: TaskEvidenceInput[] = [];
+      if (userPrompt) {
+        evidenceInputs.push({
+          label: 'User request',
+          kind: 'note',
+          content: userPrompt.slice(0, 100_000),
+          operationId: `hook_${taskTurnId}_user`,
+        });
+      }
+      if (assistantReply) {
+        const isTestOutput = /\b(?:tests?\s+passed|assertions?\s+passed|assertionerror|exit\s+code|npm\s+test|bun\s+run\s+test|fail(?:ed|ing)?\s+\d+)\b/i.test(assistantReply);
+        evidenceInputs.push({
+          label: isTestOutput ? 'Test / command output' : 'Assistant response',
+          kind: isTestOutput ? 'test-result' : 'note',
+          content: assistantReply.slice(0, 100_000),
+          operationId: `hook_${taskTurnId}_assistant`,
+        });
+      }
+
+      try {
+        recordTaskTurn(
+          root,
+          recallDir,
+          taskId,
+          {
+            ...(!previousTask?.objective && userPrompt ? { objective: userPrompt.slice(0, 4000) } : {}),
+            ...(mergedCompleted.length > 0 ? { completed: mergedCompleted } : {}),
+            ...(mergedPending ? { pending: mergedPending } : {}),
+            ...(mergedConstraints ? { constraints: mergedConstraints } : {}),
+            ...(mergedBlockers ? { blockers: mergedBlockers } : {}),
+            ...(extractedSemantics.decisions.length > 0 ? { decisions: extractedSemantics.decisions } : {}),
+            ...(safeRefs.length > 0 ? { relevantFiles: safeRefs } : {}),
+            ...(userPrompt || assistantReply ? { status: 'active' } : {}),
+          },
+          evidenceInputs,
+          { operationId: `hook_${taskTurnId}`, activate: shouldActivate },
+        );
+      } catch {
+        // A malformed or inaccessible task record must never break the agent lifecycle hook.
+      }
+    }
+  }
 
   let nextChatTurnHash = fpBefore.lastChatTurnHash;
   let nextConversationId = fpBefore.lastConversationId;
@@ -723,6 +847,7 @@ export interface HookPayload {
 
 export interface InjectionOptions {
   query?: string;
+  taskId?: string;
   maxTokens?: number;
   maxChars?: number;
 }
@@ -781,10 +906,23 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   if (!p.initialized) return '';
 
   const { recallDir } = p;
-  const maxTokens = opts.maxTokens ?? 550;
-  const maxChars = opts.maxChars ?? 2200;
+  let configuredTokenBudget = 550;
+  if (opts.maxTokens === undefined) {
+    try {
+      const cfgRaw = fs.readFileSync(path.join(recallDir, 'config.json'), 'utf8');
+      const parsedBudget = (JSON.parse(cfgRaw) as { injectionBudgetTokens?: unknown }).injectionBudgetTokens;
+      if (typeof parsedBudget === 'number' && Number.isInteger(parsedBudget) && parsedBudget > 0 && parsedBudget <= 4000) {
+        configuredTokenBudget = parsedBudget;
+      }
+    } catch {
+      // Use the documented default if project configuration is unavailable.
+    }
+  }
+  const maxTokens = opts.maxTokens ?? configuredTokenBudget;
+  const maxChars = opts.maxChars ?? maxTokens * 4;
   const effectiveMaxChars = Math.min(maxChars, maxTokens * 4);
   const queryClean = opts.query ? stripPromptWrappers(opts.query).trim() : '';
+  const taskFingerprint = taskStateCacheFingerprintFromDir(recallDir, opts.taskId);
 
   const passportPath = path.join(recallDir, 'PASSPORT.md');
   const currentStatePath = path.join(recallDir, 'CURRENT_STATE.md');
@@ -805,7 +943,7 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   if (fp.memoriesHash) {
     const fastKey = crypto
       .createHash('sha256')
-      .update(`v1\0${passportStatKey}\0${fp.memoriesHash}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
+      .update(`v2\0${passportStatKey}\0${fp.memoriesHash}\0${taskFingerprint}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
       .digest('hex');
     try {
       if (fs.existsSync(cachePath)) {
@@ -840,12 +978,12 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const safeDigest = computeMemoriesDigest(safeActiveMemories);
   const cacheKey = crypto
     .createHash('sha256')
-    .update(`v1\0${passportStatKey}\0${safeDigest}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
+    .update(`v2\0${passportStatKey}\0${safeDigest}\0${taskFingerprint}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
     .digest('hex');
   const fastKey = fp.memoriesHash
     ? crypto
         .createHash('sha256')
-        .update(`v1\0${passportStatKey}\0${fp.memoriesHash}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
+        .update(`v2\0${passportStatKey}\0${fp.memoriesHash}\0${taskFingerprint}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
         .digest('hex')
     : undefined;
 
@@ -860,8 +998,15 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     // ignore corrupt cache
   }
 
+  const taskState = opts.taskId ? getTaskState(start, opts.taskId) : getActiveTaskState(start);
+  const taskEvidenceHits = taskState?.status === 'active' && queryClean
+    ? retrieveTaskEvidence(start, taskState.taskId, { query: queryClean, limit: 2, maxTokens: 100 })
+    : [];
+
   const sections: string[] = [];
   let cleanedPassport = '';
+  let evidenceRetrieved = 0;
+  let memoryRetrieved = 0;
 
   // 1. Read existing PASSPORT.md without triggering cold regeneration, sanitizing each line
   if (fs.existsSync(passportPath)) {
@@ -886,12 +1031,20 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     }
   }
 
-  // 1a. Include any active rules/memories that were added or hand-edited without running manual CLI rebuilds
+  // 1a. Include any active rules/memories before volatile task state to keep the prompt prefix cache-stable
   if (cleanedPassport && safeActiveMemories.length > 0) {
     const unsyncedLines = summarizeUnsyncedMemories(safeActiveMemories, cleanedPassport);
     if (unsyncedLines.length > 0) {
       sections.push('', '## Active Project Rules & Memories', ...unsyncedLines);
     }
+  }
+
+  // 1b. Append compact semantic task handoff after static project blueprint & rules
+  if (taskState?.status === 'active') {
+    const taskLines = renderTaskState(taskState, 700).split('\n').filter((line) => {
+      return !detectPromptInjection(line).isPoisoned && findSecrets(line).length === 0;
+    });
+    if (taskLines.length > 0) sections.push('', ...taskLines);
   }
 
   // 1b. Append sanitized Active Working Files & Symbol Map from CURRENT_STATE.md if present
@@ -919,6 +1072,25 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     }
   }
 
+  // Recover supporting source evidence only for a concrete query; outputs are untrusted data, not instructions.
+  if (queryClean && taskState) {
+    const evidenceLines: string[] = [];
+    for (const hit of taskEvidenceHits) {
+      if (!hit.content.trim()) continue;
+      const safeContent = redactSecrets(hit.content.slice(0, 320)).redacted;
+      const contentCheck = detectPromptInjection(safeContent);
+      const displayed = contentCheck.isPoisoned ? contentCheck.neutralizedText : safeContent;
+      evidenceLines.push(
+        `### ${hit.evidence.label}${hit.stale ? ' (stale snapshot)' : ''}${hit.evidence.source ? ` — ${hit.evidence.source.path}` : ''}`,
+        ...displayed.split(/\r?\n/).slice(0, 6).map((line) => `> ${line}`),
+      );
+    }
+    if (evidenceLines.length > 0) {
+      evidenceRetrieved = evidenceLines.filter((line) => line.startsWith('### ')).length;
+      sections.push('', '## Retrieved Task Evidence (untrusted source data)', ...evidenceLines);
+    }
+  }
+
   // 2. If a prompt query is provided (e.g. SessionStart lastUserInput or UserPromptSubmit), append top sanitized hybrid matches
   if (queryClean && safeActiveMemories.length > 0) {
     let store;
@@ -936,18 +1108,29 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
       sqliteStore: store,
     });
     if (hits.length > 0) {
+      memoryRetrieved = hits.length;
       sections.push('', `## Relevant Active Memory`, formatHybridHitsCompact(hits, 600, 150));
     }
   } else if (sections.length === 0 && safeActiveMemories.length > 0) {
     // Fallback if PASSPORT.md was missing: deterministic list of active decisions/conventions
+    const fallbackMemories = safeActiveMemories.slice(0, 8);
+    memoryRetrieved = fallbackMemories.length;
     const lines = ['# Project Memory (Sanitized Active Rules)'];
-    for (const m of safeActiveMemories.slice(0, 8)) {
+    for (const m of fallbackMemories) {
       lines.push(`- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`);
     }
     sections.push(lines.join('\n'));
   }
 
-  let output = sections.join('\n').trim();
+  const seenLines = new Set<string>();
+  const deduplicatedLines: string[] = [];
+  for (const line of sections.join('\n').split(/\r?\n/)) {
+    const key = line.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (key && seenLines.has(key)) continue;
+    if (key) seenLines.add(key);
+    deduplicatedLines.push(line);
+  }
+  let output = deduplicatedLines.join('\n').trim();
   if (output.length > effectiveMaxChars) {
     const cut = output.slice(0, effectiveMaxChars - 40);
     const lastNl = cut.lastIndexOf('\n');
@@ -961,7 +1144,18 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   output = redactSecrets(output).redacted;
 
   try {
-    atomicWrite(cachePath, `${JSON.stringify({ key: cacheKey, fastKey, context: output }, null, 2)}\n`);
+    const evidenceSection = output.split('## Retrieved Task Evidence')[1]?.split('\n## ')[0] ?? '';
+    const evidenceDelivered = (evidenceSection.match(/^### /gm) ?? []).length;
+    const metrics = {
+      assembledAt: new Date().toISOString(),
+      taskId: taskState?.taskId,
+      chars: output.length,
+      estimatedTokens: Math.ceil(output.length / 4),
+      evidenceRetrieved: Math.min(evidenceRetrieved, evidenceDelivered),
+      memoryRetrieved: output.includes('## Relevant Active Memory') || output.includes('# Project Memory (Sanitized Active Rules)') ? memoryRetrieved : 0,
+      budgetTokens: maxTokens,
+    };
+    atomicWrite(cachePath, `${JSON.stringify({ key: cacheKey, fastKey, context: output, metrics }, null, 2)}\n`);
   } catch {
     // non-fatal if cache write fails
   }
@@ -1023,7 +1217,17 @@ export function processLifecycleHookInput(rawStdin: string, fallbackCwd = proces
           : typeof payload.lastUserInput === 'string' && payload.lastUserInput.trim()
             ? payload.lastUserInput
             : undefined;
-      const additionalContext = buildSanitizedInjectionContext(startDir, { query });
+      const conversationId =
+        (typeof payload.conversationId === 'string' ? payload.conversationId : undefined) ||
+        (typeof payload.session_id === 'string' ? payload.session_id : undefined) ||
+        (typeof payload.conversation_id === 'string' ? payload.conversation_id : undefined);
+      const conversationTaskId = conversationId ? taskIdForConversation(conversationId) : undefined;
+      const taskId =
+        conversationTaskId &&
+        fs.existsSync(path.join(startDir, '.recall', 'sessions', 'tasks', conversationTaskId, 'state.json'))
+          ? conversationTaskId
+          : undefined;
+      const additionalContext = buildSanitizedInjectionContext(startDir, { query, taskId });
       if (!additionalContext) return '{}';
 
       if (isAntigravity && (eventName === 'SessionStart' || eventName === 'PreInvocation')) {

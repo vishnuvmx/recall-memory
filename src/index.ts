@@ -43,6 +43,32 @@ export {
 export { seed } from './core/seed.js';
 export { generateProjectMap } from './core/mapper.js';
 export { recordCheckpoint, buildActiveFileSymbolMap, pruneSessions, pruneSessionLog } from './core/checkpoint.js';
+export {
+  getTaskState,
+  listTaskStates,
+  getActiveTaskState,
+  activateTaskState,
+  updateTaskState,
+  recordTaskEvidence,
+  recordTaskTurn,
+  extractTaskSemantics,
+  listTaskEvidence,
+  retrieveTaskEvidence,
+  renderTaskState,
+  validateTaskHandoff,
+} from './core/task-state.js';
+export type {
+  ExtractedTaskSemantics,
+  TaskDecision,
+  TaskEvidence,
+  TaskEvidenceInput,
+  TaskFileReference,
+  TaskHandoffValidation,
+  TaskState,
+  TaskStatePatch,
+  TaskUpdateOptions,
+  RetrievedTaskEvidence,
+} from './core/task-state.js';
 export { runDoctor } from './core/doctor.js';
 export { costReport } from './core/cost.js';
 export { where, formatWhere } from './core/where.js';

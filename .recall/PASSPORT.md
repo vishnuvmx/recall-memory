@@ -15,6 +15,7 @@
 - `npm run test` → `node --test tests/*.test.mjs`
 - `npm run sync` → `node dist/cli/index.js sync`
 - `npm run bench` → `node scripts/benchmark.js`
+- `npm run bench:handoff` → `node scripts/benchmark-handoff.js`
 - `npm run eval` → `node scripts/eval.js`
 
 ## 3. Non-Volatile Rules, Decisions & Invariants
@@ -39,7 +40,7 @@
 - `src/core/checkpoint.ts`: `CheckpointOptions`, `CheckpointResult`, `SessionLogEntry`, `getCurrentTimestamp`, `parseSessionLogEntries`
 - `src/core/config.ts`: `configPath`, `defaultConfig`, `loadConfig`, `writeConfig`
 - `src/core/conflict.ts`: `ConflictCheckResult`, `isMemoryExpired`, `supersedeMemory`, `deprecateMemory`, `detectConflicts`
-- `src/core/cost.ts`: `estimateTokens`, `CostLine`, `CostReport`, `costReport`
+- `src/core/cost.ts`: `estimateTokens`, `CostLine`, `ContextMetrics`, `CostReport`, `costReport`
 - `src/core/doctor.ts`: `Check`, `runDoctor`
 - `src/core/embeddings.ts`: `CURRENT_EMBEDDING_MODEL`, `CURRENT_EMBEDDING_VERSION`, `EMBEDDING_DIMENSIONS`, `EmbeddingResult`, `hashContent`
 - `src/core/git.ts`: `GitInfo`, `hasGitDir`, `gitInfo`, `gitHeadSha`, `recallChanges`
@@ -47,6 +48,5 @@
 - `src/core/index-builder.ts`: `buildIndexBlock`, `indexPath`, `renderIndex`, `rebuildIndex`, `IndexState`
 - `src/core/init.ts`: `InitReport`, `initProject`
 - `src/core/landmarks.ts`: `Landmark`, `FileLandmarks`, `extractLandmarks`, `CacheRecord`, `OtherFileRecord`
-- `src/core/mapper.ts`: `DEFAULT_IGNORED_DIRS`, `TEST_FILE_REGEX`, `DirectoryInfo`, `ProjectMapData`, `createGitignoreFilter`
-- _... (21 more modules — query `recall where <name>`)_
+- _... (24 more modules — query `recall where <name>`)_
 <!-- recall:passport:end -->

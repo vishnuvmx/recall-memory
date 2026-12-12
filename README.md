@@ -13,7 +13,7 @@ Init once — your AI agent does the reading, learning, and checkpointing.
 
 <!-- Badges -->
 
-[![Status: Alpha](https://img.shields.io/badge/status-alpha%20(v0.5.0)-orange.svg)](#-about)
+[![Status: Alpha](https://img.shields.io/badge/status-alpha%20(v0.6.0)-orange.svg)](#-about)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
@@ -58,7 +58,7 @@ Init once — your AI agent does the reading, learning, and checkpointing.
 ## 🎯 About
 
 > [!NOTE]
-> **Status: Alpha (v0.5.0)**. Recall gives AI coding agents persistent project memory in plain Markdown inside `.recall/`.
+> **Status: Alpha (v0.6.0)**. Recall gives AI coding agents persistent project memory in plain Markdown inside `.recall/`.
 
 AI coding agents forget decisions between sessions and repeatedly re-scan entire repositories. Recall gives them structured memory and codebase topology with complete automation and zero prompt bloat.
 
@@ -176,18 +176,20 @@ Running `recall init` creates:
   MEMORY.md               # Human-curated invariants & negative architectural boundaries
   INDEX.md                # Generated catalog of active decisions, lessons, and conventions
   PROJECT_MAP.md          # Generated codebase topology, entry points, design tokens, landmarks
-  CURRENT_STATE.md        # Single-snapshot iteration state (progress, active files, next steps)
+  CURRENT_STATE.md        # Legacy iteration snapshot and active file map
   rules/                  # Project conventions and rules
   decisions/              # Architectural decision records
   lessons/                # Lessons learned and documented failed approaches
   tasks/                  # Task definitions and status
   sessions/
-    session-log.md        # Rolling 14-day history of session checkpoints (auto-pruned as log grows)
+    session-log.md        # Rolling 14-day history of legacy checkpoints
+    active-task.json      # Selected task restored at SessionStart
+    tasks/<task-id>/      # Versioned semantic task state, chat evidence, and optional file snapshots
   logs/
     CHANGELOG.md          # Local memory operation log
 ```
 
-Memory files are Markdown with validated YAML frontmatter (`id, title, type, created, updated, tags, status, verification, sources`).
+Memory files are Markdown with validated YAML frontmatter (`id, title, type, created, updated, tags, status, verification, sources`). Semantic task state and evidence are local JSON under `.recall/sessions/tasks/`; lifecycle hooks capture sanitized chat turns and relevant file references. File contents are snapshotted selectively through `recall task evidence` to avoid Stop-hook I/O overhead. Original evidence is separate from the compact handoff and is retrieved only for a matching query.
 
 ---
 
@@ -204,7 +206,12 @@ Memory files are Markdown with validated YAML frontmatter (`id, title, type, cre
 | `recall review [--approve-all] [--archive-all]`                      | Optional audit command: inspects pending proposed memories and allows batch activation or archiving.                                                      |
 | `recall approve <id>`                                                | Promotes a `proposed` memory to `active` (only needed if running in gated `review` mode).                                                                   |
 | `recall archive <id>`                                                | Sets status to `archived`. Kept on disk for history but excluded from default search. Never deletes files.                                                 |
-| `recall checkpoint [summary] [--auto] [--hook]`                      | Records an iteration snapshot. Run automatically by the agent `Stop` hook; manual invocation is optional.                                                 |
+| `recall checkpoint [summary] [--auto] [--hook]`                      | Records the legacy iteration snapshot and session log entry.                                                                                              |
+| `recall task update <id> [--objective ...] [--pending ...]`           | Create or update versioned semantic task state; the updated task becomes active by default.                                                                 |
+| `recall task show [id]` / `recall task list`                         | Inspect a task handoff or list concurrent task states.                                                                                                   |
+| `recall task decision <id> <decision> --why ... [--evidence ...]`     | Record a decision and link it to preserved evidence.                                                                                                     |
+| `recall task evidence <id> <label> --text ...`                       | Preserve test/tool output or snapshot a project file (optionally with `--lines 12-20`).                                                                   |
+| `recall evidence <id> [query]`                                       | Retrieve original saved evidence on demand; stale file snapshots are labeled.                                                                            |
 | `recall prune [--days D] [--max N]`                                  | Prunes entries in `session-log.md` older than the retention window (default: 14 days) or exceeding max entries (default: 50).                               |
 | `recall status [--json]`                                             | Displays memory counts, index health, agent integration status, and uncommitted memory changes.                                                            |
 | `recall map`                                                         | Regenerates `PROJECT_MAP.md` directory layout and file line landmarks (skipping test files to preserve production token context).                           |
