@@ -35,7 +35,7 @@ const parseProfile = (v?: string): ProfileTier | undefined => {
 
 const program = new Command('recall')
   .description('Zero-maintenance, local-first project memory for AI coding agents. Plain Markdown, no network.')
-  .version('0.6.0');
+  .version('0.7.0');
 
 program.command('init')
   .description('Create .recall/, non-volatile PASSPORT.md, and install managed agent instructions')

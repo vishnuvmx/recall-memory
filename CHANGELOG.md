@@ -2,6 +2,18 @@
 
 All notable changes to `@vishnuvmx/recall-memory` are documented in this file.
 
+## [0.7.0] - 2026-12-23
+
+### Added
+- **Local-only Antigravity plugin packaging (PR #2):** Added `.antigravity-plugin/plugin.json`, `hooks.json`, `rules/AGENTS.md`, `skills/recall/SKILL.md`, `scripts/hook.mjs`, and `assets/logo.png` so Recall can be installed directly as a free, local-only Antigravity plugin.
+- **Unified cross-model SessionStart handoff (PR #2):** Added a 3-turn trail, live uncommitted Git file list, pending proposal count, and per-section budget reservation so a large `PASSPORT.md` never starves handoff context.
+
+### Changed
+- **Minimal core refactor (PR #1):** Cut ~54% of the codebase by removing unused/dead subsystems (`src/core/task-state.ts`, `src/core/embeddings.ts`, `src/core/seed.ts`, `src/core/background-queue.ts`, `src/core/write-queue.ts`, `src/security/auth.ts`, `src/security/isolation.ts`, `src/utils/logger.ts`), stale benchmark dumps, and rrf/raw fusion modes; streamlined `landmarks`, `mapper`, `chat-sync`, `checkpoint`, `passport`, and `cli`.
+
+### Fixed
+- **E2E handoff & performance fixes (PR #3):** Fixed `scripts/hook.mjs` caller CWD inheritance, long `activeFileMap` line trimming, `PASSPORT.md` export ranking (skipping `.d.ts`), rule deduplication, and ran `syncLandmarksIncremental` before `recordCheckpoint` to avoid double-parsing edited files.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "recall-memory",
   "displayName": "Recall Memory",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Local-first Markdown + SQLite FTS5 project memory with automatic SessionStart/Stop hooks and zero network calls or MCP overhead.",
   "logo": "assets/logo.png",
   "suggestedPrompts": [
