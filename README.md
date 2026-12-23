@@ -144,6 +144,20 @@ npm run build
 npm link    # exposes `recall` globally
 ```
 
+### As an Antigravity Plugin (100% Free, Local-Only)
+
+Recall ships as a zero-network, zero-MCP-bloat native Antigravity plugin (`.antigravity-plugin/plugin.json`, `hooks.json`, `rules/AGENTS.md`, `skills/recall/SKILL.md`, `scripts/hook.mjs`). No hosted server, no OAuth, no API keys, and MIT-licensed as-is:
+
+```bash
+git clone https://github.com/vishnuvmx/recall-memory.git
+cd recall-memory
+npm install && npm run build
+agy plugin validate .
+agy plugin install .
+```
+
+The plugin loads the lean `rules/AGENTS.md` rule, the on-demand `/recall` skill, and `SessionStart`/`Stop` lifecycle hooks (`scripts/hook.mjs` safely falls back to `{}` if `dist/` or `recall` is missing).
+
 ---
 
 ## 🚀 Quick Start

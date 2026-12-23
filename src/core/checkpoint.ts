@@ -25,6 +25,7 @@ export interface CheckpointResult {
   modifiedFiles: string[];
   referencedFiles?: string[];
   activeFileMap?: string[];
+  recentTurns?: string[];
   model?: string;
   skipped?: boolean;
 }
@@ -169,6 +170,7 @@ export function buildCurrentStateMarkdown(result: CheckpointResult): string {
     '## Previous Progress', result.summary, '',
   ];
   if (result.nextSteps) lines.push('## Previous Task Next Steps (Conditional on User Request)', result.nextSteps, '');
+  if (result.recentTurns?.length) lines.push('## Recent Turns', ...result.recentTurns.map((t) => `- ${t}`), '');
   if (result.activeFileMap?.length) lines.push('## Active Working Files & Symbol Map (Skip File Discovery)', ...result.activeFileMap, '');
   lines.push('## Files Modified in Previous Task', ...(result.modifiedFiles.length ? result.modifiedFiles.map((f) => `- \`${f}\``) : ['_Working directory clean or no uncommitted changes._']));
   if (result.referencedFiles?.length) lines.push('', '## Files Discussed / Referenced in Chat', ...result.referencedFiles.slice(0, 10).map((f) => `- \`${f}\``));
@@ -210,10 +212,19 @@ export function recordCheckpoint(root: string, recallDir: string, summary?: stri
     try { atomicWrite(path.join(recallDir, '.cache', 'task-context.json'), `${JSON.stringify({ conversationId: opts.conversationId, referencedFiles: referenced, updatedAt: timestamp }, null, 2)}\n`); } catch { /* non-fatal */ }
   }
 
+  const priorEntries = opts.clear ? [] : parseSessionLogEntries(existingRaw);
+  const recentTurns = priorEntries
+    .map((e) => e.summary.trim())
+    .filter((s) => s && s !== cleanSummary && !s.startsWith('Previous task completed.'))
+    .reverse()
+    .filter((s, i, arr) => arr.indexOf(s) === i)
+    .slice(0, 2);
+
   const result: CheckpointResult = {
     timestamp, summary: cleanSummary, nextSteps, modifiedFiles,
     ...(referenced.length ? { referencedFiles: referenced } : {}),
     ...(activeFileMap.length ? { activeFileMap } : {}),
+    ...(recentTurns.length ? { recentTurns } : {}),
     ...(opts.model ? { model: opts.model } : {}),
   };
   atomicWrite(resolveInside(recallDir, 'CURRENT_STATE.md'), buildCurrentStateMarkdown(result));
