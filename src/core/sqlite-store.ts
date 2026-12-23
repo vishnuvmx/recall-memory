@@ -5,9 +5,6 @@ import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import type { Memory } from './memory.js';
 import { stemCandidates, tokenize } from './retrieval.js';
-import { globalWriteQueue, withRetry } from './write-queue.js';
-import type { SecurityContext } from '../security/isolation.js';
-import { canReadResource } from '../security/isolation.js';
 
 const require = createRequire(import.meta.url);
 let cachedDatabaseSync: typeof DatabaseSyncType | null | undefined;
@@ -58,11 +55,6 @@ export interface DbMemoryRow {
   superseded_by: string | null;
   deprecated: number;
   deprecated_reason: string | null;
-  tenant_id: string;
-  workspace_id: string;
-  project_id: string;
-  user_id: string | null;
-  visibility: string;
   tags: string;
   sources: string;
 }
@@ -83,11 +75,10 @@ export class SqliteMemoryStore {
   }
 
   private initPragmas(): void {
-    // Enable WAL mode for high concurrency
     try {
       this.db.exec('PRAGMA journal_mode = WAL;');
     } catch {
-      // In-memory databases or some platforms might ignore or throw on WAL
+      // ignore
     }
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
@@ -114,16 +105,10 @@ export class SqliteMemoryStore {
         superseded_by TEXT,
         deprecated INTEGER NOT NULL DEFAULT 0,
         deprecated_reason TEXT,
-        tenant_id TEXT NOT NULL DEFAULT 'default',
-        workspace_id TEXT NOT NULL DEFAULT 'default',
-        project_id TEXT NOT NULL DEFAULT 'default',
-        user_id TEXT,
-        visibility TEXT NOT NULL DEFAULT 'workspace',
         tags TEXT NOT NULL DEFAULT '[]',
         sources TEXT NOT NULL DEFAULT '[]'
       );
 
-      CREATE INDEX IF NOT EXISTS idx_memories_tenant_ws ON memories(tenant_id, workspace_id);
       CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);
       CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(type);
 
@@ -133,15 +118,6 @@ export class SqliteMemoryStore {
         tags,
         body,
         tokenize = 'porter unicode61'
-      );
-
-      CREATE TABLE IF NOT EXISTS embeddings (
-        id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
-        model TEXT NOT NULL,
-        version INTEGER NOT NULL,
-        content_hash TEXT NOT NULL,
-        vector TEXT NOT NULL,
-        updated TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS recall_meta (
@@ -170,81 +146,62 @@ export class SqliteMemoryStore {
       supersededBy: r.superseded_by ?? undefined,
       deprecated: r.deprecated === 1,
       deprecatedReason: r.deprecated_reason ?? undefined,
-      tenantId: r.tenant_id,
-      workspaceId: r.workspace_id,
-      projectId: r.project_id,
-      userId: r.user_id ?? undefined,
-      visibility: r.visibility as Memory['visibility'],
       tags: JSON.parse(r.tags || '[]'),
       sources: JSON.parse(r.sources || '[]'),
     };
   }
 
   private upsertMemoryRowInTx(m: Memory): void {
-    const upsertStmt = this.db.prepare(`
-      INSERT INTO memories (
-        id, title, type, body, file, created, updated, status, verification,
-        confidence, evidence, valid_from, expires_at, version, superseded_by,
-        deprecated, deprecated_reason, tenant_id, workspace_id, project_id,
-        user_id, visibility, tags, sources
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        title = excluded.title,
-        type = excluded.type,
-        body = excluded.body,
-        file = excluded.file,
-        updated = excluded.updated,
-        status = excluded.status,
-        verification = excluded.verification,
-        confidence = excluded.confidence,
-        evidence = excluded.evidence,
-        valid_from = excluded.valid_from,
-        expires_at = excluded.expires_at,
-        version = excluded.version,
-        superseded_by = excluded.superseded_by,
-        deprecated = excluded.deprecated,
-        deprecated_reason = excluded.deprecated_reason,
-        tenant_id = excluded.tenant_id,
-        workspace_id = excluded.workspace_id,
-        project_id = excluded.project_id,
-        user_id = excluded.user_id,
-        visibility = excluded.visibility,
-        tags = excluded.tags,
-        sources = excluded.sources;
-    `);
+    this.db
+      .prepare(`
+        INSERT INTO memories (
+          id, title, type, body, file, created, updated, status, verification,
+          confidence, evidence, valid_from, expires_at, version, superseded_by,
+          deprecated, deprecated_reason, tags, sources
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          title = excluded.title,
+          type = excluded.type,
+          body = excluded.body,
+          file = excluded.file,
+          updated = excluded.updated,
+          status = excluded.status,
+          verification = excluded.verification,
+          confidence = excluded.confidence,
+          evidence = excluded.evidence,
+          valid_from = excluded.valid_from,
+          expires_at = excluded.expires_at,
+          version = excluded.version,
+          superseded_by = excluded.superseded_by,
+          deprecated = excluded.deprecated,
+          deprecated_reason = excluded.deprecated_reason,
+          tags = excluded.tags,
+          sources = excluded.sources;
+      `)
+      .run(
+        m.id,
+        m.title,
+        m.type,
+        m.body,
+        m.file,
+        m.created,
+        m.updated,
+        m.status,
+        m.verification,
+        m.confidence ?? 1.0,
+        JSON.stringify(m.evidence ?? []),
+        m.validFrom ?? null,
+        m.expiresAt ?? null,
+        m.version ?? 1,
+        m.supersededBy ?? null,
+        m.deprecated ? 1 : 0,
+        m.deprecatedReason ?? null,
+        JSON.stringify(m.tags ?? []),
+        JSON.stringify(m.sources ?? []),
+      );
 
-    const ftsDeleteStmt = this.db.prepare('DELETE FROM memories_fts WHERE id = ?;');
-    const ftsInsertStmt = this.db.prepare('INSERT INTO memories_fts (id, title, tags, body) VALUES (?, ?, ?, ?);');
-
-    upsertStmt.run(
-      m.id,
-      m.title,
-      m.type,
-      m.body,
-      m.file,
-      m.created,
-      m.updated,
-      m.status,
-      m.verification,
-      m.confidence ?? 1.0,
-      JSON.stringify(m.evidence ?? []),
-      m.validFrom ?? null,
-      m.expiresAt ?? null,
-      m.version ?? 1,
-      m.supersededBy ?? null,
-      m.deprecated ? 1 : 0,
-      m.deprecatedReason ?? null,
-      m.tenantId ?? 'default',
-      m.workspaceId ?? 'default',
-      m.projectId ?? 'default',
-      m.userId ?? null,
-      m.visibility ?? 'workspace',
-      JSON.stringify(m.tags ?? []),
-      JSON.stringify(m.sources ?? []),
-    );
-
-    ftsDeleteStmt.run(m.id);
-    ftsInsertStmt.run(m.id, m.title, (m.tags ?? []).join(' '), m.body);
+    this.db.prepare('DELETE FROM memories_fts WHERE id = ?;').run(m.id);
+    this.db.prepare('INSERT INTO memories_fts (id, title, tags, body) VALUES (?, ?, ?, ?);').run(m.id, m.title, (m.tags ?? []).join(' '), m.body);
   }
 
   /**
@@ -262,20 +219,11 @@ export class SqliteMemoryStore {
     }
   }
 
-  async upsertMemory(m: Memory): Promise<void> {
-    return globalWriteQueue.enqueue(async () => {
-      await withRetry(() => {
-        this.upsertMemorySync(m);
-      });
-    });
-  }
-
   deleteMemorySync(id: string): void {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       this.db.prepare('DELETE FROM memories WHERE id = ?;').run(id);
       this.db.prepare('DELETE FROM memories_fts WHERE id = ?;').run(id);
-      this.db.prepare('DELETE FROM embeddings WHERE id = ?;').run(id);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
@@ -283,44 +231,14 @@ export class SqliteMemoryStore {
     }
   }
 
-  async deleteMemory(id: string): Promise<void> {
-    return globalWriteQueue.enqueue(async () => {
-      await withRetry(() => {
-        this.deleteMemorySync(id);
-      });
-    });
+  getMemory(id: string): Memory | undefined {
+    const row = this.db.prepare('SELECT * FROM memories WHERE id = ?;').get(id) as DbMemoryRow | undefined;
+    return row ? this.rowToMemory(row) : undefined;
   }
 
-  getMemory(id: string, securityContext?: SecurityContext): Memory | undefined {
-    const stmt = this.db.prepare('SELECT * FROM memories WHERE id = ?;');
-    const row = stmt.get(id) as DbMemoryRow | undefined;
-    if (!row) return undefined;
-
-    const mem = this.rowToMemory(row);
-    if (securityContext && !canReadResource(securityContext, mem)) {
-      return undefined;
-    }
-    return mem;
-  }
-
-  getAllMemories(securityContext?: SecurityContext): Memory[] {
-    const stmt = this.db.prepare('SELECT * FROM memories ORDER BY id ASC;');
-    const rows = stmt.all() as unknown as DbMemoryRow[];
-    const memories = rows.map((r) => this.rowToMemory(r));
-
-    if (!securityContext) return memories;
-    return memories.filter((m) => canReadResource(securityContext, m));
-  }
-
-  getEmbedding(id: string): number[] | undefined {
-    const stmt = this.db.prepare('SELECT vector FROM embeddings WHERE id = ?;');
-    const row = stmt.get(id) as { vector: string } | undefined;
-    if (!row) return undefined;
-    try {
-      return JSON.parse(row.vector);
-    } catch {
-      return undefined;
-    }
+  getAllMemories(): Memory[] {
+    const rows = this.db.prepare('SELECT * FROM memories ORDER BY id ASC;').all() as unknown as DbMemoryRow[];
+    return rows.map((r) => this.rowToMemory(r));
   }
 
   /**
@@ -448,7 +366,6 @@ export class SqliteMemoryStore {
           if (!incomingDocIds.has(id)) {
             this.db.prepare('DELETE FROM memories WHERE id = ?;').run(id);
             this.db.prepare('DELETE FROM memories_fts WHERE id = ?;').run(id);
-            this.db.prepare('DELETE FROM embeddings WHERE id = ?;').run(id);
           }
         }
         for (const doc of incomingDocs) {
@@ -471,7 +388,7 @@ export class SqliteMemoryStore {
   }
 
   /**
-   * Fast O(N) digest check: syncs SQLite FTS5 & embeddings from Markdown ONLY when records changed.
+   * Fast O(N) digest check: syncs SQLite FTS5 from Markdown ONLY when records changed.
    * Returns true if a sync was performed, false if already up to date.
    */
   ensureSynced(memories: Memory[], filesStatKey?: string): boolean {

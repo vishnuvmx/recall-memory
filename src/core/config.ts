@@ -16,10 +16,6 @@ export function defaultConfig(): RecallConfig {
     maxLogEntries: 50,
     injectionBudgetTokens: 550,
     writes: 'auto',
-    tenantId: 'default',
-    workspaceId: 'default',
-    projectId: 'default',
-    authRequired: false,
     hybridRetrieval: true,
   };
 }

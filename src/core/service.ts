@@ -20,22 +20,19 @@ import {
 import { loadFingerprint, saveFingerprint, syncPassport, type PassportSyncResult } from './passport.js';
 import { requireInitialized, type Project } from './project.js';
 import { search, stem, tokenize, type SearchHit, type SearchOptions } from './retrieval.js';
-import { hybridSearch, type FusionMode, type HybridSearchHit } from './hybrid-retrieval.js';
+import { hybridSearch, type HybridSearchHit } from './hybrid-retrieval.js';
 import { detectConflicts } from './conflict.js';
 import { getSharedSqliteStore } from './sqlite-store.js';
 import { where, type WhereHit } from './where.js';
 import { PROFILE_BUDGETS, type ProfileTier, type WriteMode } from '../schemas/index.js';
-import type { SecurityContext } from '../security/isolation.js';
 import fs from 'node:fs';
 import { resolveInside } from '../utils/fs.js';
 
 export interface ContextOptions extends SearchOptions {
   hybrid?: boolean;
-  securityContext?: SecurityContext;
   maxTokens?: number;
   maxChars?: number;
   includeSuperseded?: boolean;
-  fusionMode?: FusionMode;
 }
 
 function refreshDerivedStores(p: Project, changedMemories?: Memory[], preloaded?: LoadResult): void {
@@ -256,11 +253,9 @@ export function contextHybrid(start: string, query: string, opts: ContextOptions
     includeArchived: opts.includeArchived,
     includeSuperseded: opts.includeSuperseded,
     minScore: opts.minScore,
-    securityContext: opts.securityContext,
     sqliteStore: store,
     maxTokens: opts.maxTokens,
     maxChars: opts.maxChars,
-    fusionMode: opts.fusionMode,
   });
 }
 
