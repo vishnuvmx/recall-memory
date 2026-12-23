@@ -26,7 +26,6 @@ export interface CheckpointResult {
   referencedFiles?: string[];
   activeFileMap?: string[];
   model?: string;
-  /** True when an auto checkpoint was skipped because nothing changed since the last one. */
   skipped?: boolean;
 }
 
@@ -39,203 +38,113 @@ export interface SessionLogEntry {
   rawText: string;
 }
 
-export function getCurrentTimestamp(): string {
-  const d = new Date();
-  return d.toISOString().replace('T', ' ').substring(0, 19);
-}
-
-export function parseSessionLogEntries(logContent: string): SessionLogEntry[] {
-  const entries: SessionLogEntry[] = [];
-  const lines = logContent.split('\n');
-  let currentHeader: { timestamp: string; date: Date } | null = null;
-  let currentLines: string[] = [];
-  let summary = '';
-  let nextSteps: string | undefined;
-  let modifiedFiles: string[] | undefined;
-
-  const flush = () => {
-    if (currentHeader) {
-      entries.push({
-        timestamp: currentHeader.timestamp,
-        date: currentHeader.date,
-        summary: summary || 'Task checkpoint',
-        nextSteps,
-        modifiedFiles,
-        rawText: currentLines.join('\n').trim(),
-      });
-    }
-    currentHeader = null;
-    currentLines = [];
-    summary = '';
-    nextSteps = undefined;
-    modifiedFiles = undefined;
-  };
-
-  for (const line of lines) {
-    const match = line.match(/^###\s*\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})\]\s*Checkpoint/i);
-    if (match) {
-      flush();
-      const ts = match[1]!;
-      const parsedDate = new Date(ts.replace(' ', 'T') + 'Z');
-      currentHeader = {
-        timestamp: ts,
-        date: isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
-      };
-      currentLines.push(line);
-      continue;
-    }
-
-    if (currentHeader) {
-      currentLines.push(line);
-      const summaryMatch = line.match(/^-\s*\*\*Summary\*\*:\s*(.*)$/i);
-      if (summaryMatch) {
-        summary = summaryMatch[1]!.trim();
-      }
-      const nextMatch = line.match(/^-\s*\*\*Next\*\*:\s*(.*)$/i);
-      if (nextMatch) {
-        nextSteps = nextMatch[1]!.trim();
-      }
-      const modMatch = line.match(/^-\s*\*\*Modified\*\*:\s*(.*)$/i);
-      if (modMatch) {
-        modifiedFiles = modMatch[1]!.split(',').map((f) => f.trim()).filter(Boolean);
-      }
-    }
-  }
-  flush();
-
-  return entries;
-}
-
 export interface PruneOptions {
   retentionDays?: number;
   maxEntries?: number;
   now?: Date;
 }
 
-export function pruneSessionLog(
-  logContent: string,
-  opts: PruneOptions = {}
-): { content: string; retained: SessionLogEntry[]; removedCount: number } {
-  const retentionDays = opts.retentionDays ?? 14;
-  const maxEntries = opts.maxEntries ?? 50;
-  const now = opts.now ?? new Date();
-  const cutoffTime = now.getTime() - retentionDays * 24 * 60 * 60 * 1000;
+export const getCurrentTimestamp = (): string => new Date().toISOString().replace('T', ' ').substring(0, 19);
 
-  const entries = parseSessionLogEntries(logContent);
-  if (entries.length === 0) {
-    return {
-      content: logContent.trim() ? logContent.trim() : '# Session Log',
-      retained: [],
-      removedCount: 0,
-    };
-  }
+export function parseSessionLogEntries(logContent: string): SessionLogEntry[] {
+  const entries: SessionLogEntry[] = [];
+  let header: { timestamp: string; date: Date } | null = null;
+  let lines: string[] = [];
+  let summary = '';
+  let nextSteps: string | undefined;
+  let modifiedFiles: string[] | undefined;
 
-  // Filter out entries older than retention cutoff (e.g. 14 days)
-  let retained = entries.filter((e) => e.date.getTime() >= cutoffTime);
-
-  // If total entries still exceed maxEntries, keep only the newest ones
-  if (retained.length > maxEntries) {
-    retained = retained.slice(-maxEntries);
-  }
-
-  const removedCount = entries.length - retained.length;
-  const header = '# Session Log';
-  const body = retained.map((e) => e.rawText).join('\n\n');
-  const content = body ? `${header}\n\n${body}\n` : `${header}\n`;
-
-  return {
-    content,
-    retained,
-    removedCount,
+  const flush = (): void => {
+    if (header) {
+      entries.push({ timestamp: header.timestamp, date: header.date, summary: summary || 'Task checkpoint', nextSteps, modifiedFiles, rawText: lines.join('\n').trim() });
+    }
+    header = null; lines = []; summary = ''; nextSteps = undefined; modifiedFiles = undefined;
   };
+
+  for (const line of logContent.split('\n')) {
+    const m = /^###\s*\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})\]\s*Checkpoint/i.exec(line);
+    if (m) {
+      flush();
+      const d = new Date(`${m[1]!.replace(' ', 'T')}Z`);
+      header = { timestamp: m[1]!, date: isNaN(d.getTime()) ? new Date() : d };
+      lines.push(line);
+      continue;
+    }
+    if (!header) continue;
+    lines.push(line);
+    const s = /^-\s*\*\*Summary\*\*:\s*(.*)$/i.exec(line);
+    if (s) summary = s[1]!.trim();
+    const n = /^-\s*\*\*Next\*\*:\s*(.*)$/i.exec(line);
+    if (n) nextSteps = n[1]!.trim();
+    const mod = /^-\s*\*\*Modified\*\*:\s*(.*)$/i.exec(line);
+    if (mod) modifiedFiles = mod[1]!.split(',').map((f) => f.trim()).filter(Boolean);
+  }
+  flush();
+  return entries;
 }
 
-export function pruneSessions(
-  recallDir: string,
-  opts: PruneOptions = {}
-): { removedCount: number; remainingCount: number } {
-  const logFile = path.join(recallDir, 'sessions', 'session-log.md');
-  if (!fs.existsSync(logFile)) {
-    return { removedCount: 0, remainingCount: 0 };
-  }
+function getRetention(recallDir: string, opts: PruneOptions): { retentionDays: number; maxEntries: number } {
   let retentionDays = 14;
   let maxEntries = 50;
   try {
     const cfg = loadConfig(recallDir);
-    if (cfg.retentionDays) retentionDays = cfg.retentionDays;
-    if (cfg.maxLogEntries) maxEntries = cfg.maxLogEntries;
-  } catch {
-    // Non-fatal fallback to defaults
-  }
-  if (opts.retentionDays !== undefined) retentionDays = opts.retentionDays;
-  if (opts.maxEntries !== undefined) maxEntries = opts.maxEntries;
+    retentionDays = cfg.retentionDays || retentionDays;
+    maxEntries = cfg.maxLogEntries || maxEntries;
+  } catch { /* defaults */ }
+  return { retentionDays: opts.retentionDays ?? retentionDays, maxEntries: opts.maxEntries ?? maxEntries };
+}
 
-  const raw = fs.readFileSync(logFile, 'utf8');
-  const res = pruneSessionLog(raw, { retentionDays, maxEntries, now: opts.now });
+export function pruneSessionLog(logContent: string, opts: PruneOptions = {}): { content: string; retained: SessionLogEntry[]; removedCount: number } {
+  const entries = parseSessionLogEntries(logContent);
+  if (!entries.length) return { content: logContent.trim() || '# Session Log', retained: [], removedCount: 0 };
+  const cutoff = (opts.now ?? new Date()).getTime() - (opts.retentionDays ?? 14) * 86_400_000;
+  const maxEntries = opts.maxEntries ?? 50;
+  const retained = entries.filter((e) => e.date.getTime() >= cutoff).slice(-maxEntries);
+  const body = retained.map((e) => e.rawText).join('\n\n');
+  return { content: body ? `# Session Log\n\n${body}\n` : '# Session Log\n', retained, removedCount: entries.length - retained.length };
+}
+
+export function pruneSessions(recallDir: string, opts: PruneOptions = {}): { removedCount: number; remainingCount: number } {
+  const logFile = path.join(recallDir, 'sessions', 'session-log.md');
+  if (!fs.existsSync(logFile)) return { removedCount: 0, remainingCount: 0 };
+  const res = pruneSessionLog(fs.readFileSync(logFile, 'utf8'), { ...getRetention(recallDir, opts), now: opts.now });
   atomicWrite(logFile, res.content);
   return { removedCount: res.removedCount, remainingCount: res.retained.length };
 }
 
 const CODE_FILE_EXT_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|cpp|cs|rb|php|dart|kt|swift)$/i;
-
-interface TaskContextCache {
-  conversationId?: string;
-  referencedFiles: string[];
-  updatedAt: string;
-}
+interface TaskContextCache { conversationId?: string; referencedFiles: string[]; updatedAt: string; }
 
 function loadTaskContext(recallDir: string): TaskContextCache {
-  const file = path.join(recallDir, '.cache', 'task-context.json');
   try {
-    if (fs.existsSync(file)) {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<TaskContextCache>;
-      if (parsed && Array.isArray(parsed.referencedFiles)) {
-        return {
-          conversationId: typeof parsed.conversationId === 'string' ? parsed.conversationId : undefined,
-          referencedFiles: parsed.referencedFiles.filter((f): f is string => typeof f === 'string'),
-          updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
-        };
-      }
+    const parsed = JSON.parse(fs.readFileSync(path.join(recallDir, '.cache', 'task-context.json'), 'utf8')) as Partial<TaskContextCache>;
+    if (Array.isArray(parsed.referencedFiles)) {
+      return {
+        conversationId: typeof parsed.conversationId === 'string' ? parsed.conversationId : undefined,
+        referencedFiles: parsed.referencedFiles.filter((f): f is string => typeof f === 'string'),
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      };
     }
-  } catch {
-    // ignore corrupt cache
-  }
+  } catch { /* ignore */ }
   return { referencedFiles: [], updatedAt: '' };
-}
-
-function saveTaskContext(recallDir: string, ctx: TaskContextCache): void {
-  const file = path.join(recallDir, '.cache', 'task-context.json');
-  try {
-    atomicWrite(file, `${JSON.stringify(ctx, null, 2)}\n`);
-  } catch {
-    // non-fatal
-  }
 }
 
 export function buildActiveFileSymbolMap(root: string, files: string[], recallDir?: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   const rootAbs = path.resolve(root);
-  const cachedStore = recallDir ? loadLandmarksCache(recallDir) : null;
-
-  for (const rawFile of files) {
-    const rel = rawFile.replace(/\\/g, '/').trim();
+  const store = recallDir ? loadLandmarksCache(recallDir) : null;
+  for (const raw of files) {
+    const rel = raw.replace(/\\/g, '/').trim();
     if (!rel || seen.has(rel) || !CODE_FILE_EXT_RE.test(rel)) continue;
     seen.add(rel);
-
     const abs = path.resolve(rootAbs, rel);
     if (!abs.startsWith(rootAbs + path.sep) && abs !== rootAbs) continue;
     let stat: fs.Stats;
-    try {
-      stat = fs.statSync(abs);
-      if (!stat.isFile() || stat.size > 256 * 1024) continue;
-    } catch {
-      continue;
-    }
-
+    try { stat = fs.statSync(abs); if (!stat.isFile() || stat.size > 262144) continue; } catch { continue; }
     let lineCount = 0;
     let symbols: Array<{ name: string; line: number }> = [];
-    const cached = cachedStore?.files[rel];
+    const cached = store?.files[rel];
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
       lineCount = cached.totalLines;
       symbols = cached.landmarks.filter((lm) => lm.kind !== 'section').slice(0, 12);
@@ -243,199 +152,83 @@ export function buildActiveFileSymbolMap(root: string, files: string[], recallDi
       try {
         const content = fs.readFileSync(abs, 'utf8');
         lineCount = content.split(/\r?\n/).length;
-        const ext = path.extname(rel).toLowerCase();
-        symbols = extractLandmarks(content, ext)
-          .filter((lm) => lm.kind !== 'section')
-          .slice(0, 12);
-      } catch {
-        continue;
-      }
+        symbols = extractLandmarks(content, path.extname(rel).toLowerCase()).filter((lm) => lm.kind !== 'section').slice(0, 12);
+      } catch { continue; }
     }
-
-    if (symbols.length > 0) {
-      const symText = symbols.map((s) => `\`${s.name}\` (:${s.line})`).join(', ');
-      out.push(`- \`${rel}\` (${lineCount} lines): ${symText}`);
-    } else {
-      out.push(`- \`${rel}\` (${lineCount} lines)`);
-    }
+    out.push(symbols.length ? `- \`${rel}\` (${lineCount} lines): ${symbols.map((s) => `\`${s.name}\` (:${s.line})`).join(', ')}` : `- \`${rel}\` (${lineCount} lines)`);
     if (out.length >= 8) break;
   }
-
   return out;
 }
 
 export function buildCurrentStateMarkdown(result: CheckpointResult): string {
-  const lines: string[] = [
-    '# Previous Iteration State (Historical Context Only)',
-    '',
+  const lines = [
+    '# Previous Iteration State (Historical Context Only)', '',
     `> **Last Updated**: ${result.timestamp}${result.model ? ` · **Model**: ${result.model}` : ''}`,
-    '> **AI AGENTS**: This records what happened in the PREVIOUS session. DO NOT execute these files or next steps unless the user explicitly asks to continue that specific work. Always prioritize the user\'s current prompt.',
-    '',
-    '## Previous Progress',
-    result.summary,
-    '',
+    "> **AI AGENTS**: Historical context only. Always prioritize the user's current prompt.", '',
+    '## Previous Progress', result.summary, '',
   ];
-
-  if (result.nextSteps) {
-    lines.push('## Previous Task Next Steps (Conditional on User Request)', result.nextSteps, '');
-  }
-
-  if (result.activeFileMap && result.activeFileMap.length > 0) {
-    lines.push('## Active Working Files & Symbol Map (Skip File Discovery)');
-    for (const entry of result.activeFileMap) {
-      lines.push(entry);
-    }
-    lines.push('');
-  }
-
-  lines.push('## Files Modified in Previous Task');
-  if (result.modifiedFiles.length === 0) {
-    lines.push('_Working directory clean or no uncommitted changes._');
-  } else {
-    for (const file of result.modifiedFiles) {
-      lines.push(`- \`${file}\``);
-    }
-  }
-  if (result.referencedFiles && result.referencedFiles.length > 0) {
-    lines.push('', '## Files Discussed / Referenced in Chat');
-    for (const file of result.referencedFiles.slice(0, 10)) {
-      lines.push(`- \`${file}\``);
-    }
-  }
-  lines.push('');
-
-  return lines.join('\n');
+  if (result.nextSteps) lines.push('## Previous Task Next Steps (Conditional on User Request)', result.nextSteps, '');
+  if (result.activeFileMap?.length) lines.push('## Active Working Files & Symbol Map (Skip File Discovery)', ...result.activeFileMap, '');
+  lines.push('## Files Modified in Previous Task', ...(result.modifiedFiles.length ? result.modifiedFiles.map((f) => `- \`${f}\``) : ['_Working directory clean or no uncommitted changes._']));
+  if (result.referencedFiles?.length) lines.push('', '## Files Discussed / Referenced in Chat', ...result.referencedFiles.slice(0, 10).map((f) => `- \`${f}\``));
+  return `${lines.join('\n')}\n`;
 }
 
-export function recordCheckpoint(
-  root: string,
-  recallDir: string,
-  summary?: string,
-  opts: CheckpointOptions = {}
-): CheckpointResult {
-  const rawChanges = opts.precomputedModifiedFiles ?? (repoChanges(root) ?? []);
-  const modifiedFiles = opts.clear ? [] : rawChanges.slice(0, 20); // Top 20 active files
-
+export function recordCheckpoint(root: string, recallDir: string, summary?: string, opts: CheckpointOptions = {}): CheckpointResult {
+  const modifiedFiles = opts.clear ? [] : (opts.precomputedModifiedFiles ?? repoChanges(root) ?? []).slice(0, 20);
   let cleanSummary = summary?.trim();
-  if (opts.clear) {
-    cleanSummary = 'Previous task completed. Ready for new instructions.';
-  } else if (!cleanSummary || cleanSummary === 'Task checkpoint') {
-    if (modifiedFiles.length > 0) {
-      const sample = modifiedFiles.slice(0, 3).join(', ');
-      const extra = modifiedFiles.length > 3 ? ` (+${modifiedFiles.length - 3} more)` : '';
-      cleanSummary = `Session update: modified ${sample}${extra}`;
-    } else {
-      cleanSummary = 'Session chat iteration completed (working directory clean)';
-    }
+  if (opts.clear) cleanSummary = 'Previous task completed. Ready for new instructions.';
+  else if (!cleanSummary || cleanSummary === 'Task checkpoint') {
+    cleanSummary = modifiedFiles.length
+      ? `Session update: modified ${modifiedFiles.slice(0, 3).join(', ')}${modifiedFiles.length > 3 ? ` (+${modifiedFiles.length - 3} more)` : ''}`
+      : 'Session chat iteration completed (working directory clean)';
   }
-
   cleanSummary = redactSecrets(cleanSummary).redacted;
-  const safeNextSteps = opts.clear || !opts.nextSteps?.trim()
-    ? undefined
-    : redactSecrets(opts.nextSteps.trim()).redacted;
-
+  const nextSteps = opts.clear || !opts.nextSteps?.trim() ? undefined : redactSecrets(opts.nextSteps.trim()).redacted;
   const timestamp = getCurrentTimestamp();
-
-  const sessionLogDir = path.join(recallDir, 'sessions');
-  const logFile = path.join(sessionLogDir, 'session-log.md');
+  const sessionDir = path.join(recallDir, 'sessions');
+  const logFile = path.join(sessionDir, 'session-log.md');
   const existingRaw = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
 
-  // Non-destructive task context: merge referenced files across turns of the same conversation
-  // so a follow-up turn never wipes out the active file symbol map from earlier turns.
-  const prevTaskCtx = opts.clear ? { referencedFiles: [], updatedAt: '' } : loadTaskContext(recallDir);
-  const incomingReferenced = opts.clear ? [] : (opts.referencedFiles ?? []);
-  const shouldCarryForward =
-    !opts.clear &&
-    (!opts.conversationId || !prevTaskCtx.conversationId || prevTaskCtx.conversationId === opts.conversationId);
-  const mergedReferencedRaw = shouldCarryForward
-    ? [...incomingReferenced, ...prevTaskCtx.referencedFiles]
-    : incomingReferenced;
-  const referenced = [...new Set(mergedReferencedRaw)].filter((f) => !modifiedFiles.includes(f)).slice(0, 10);
+  const prevCtx = opts.clear ? { referencedFiles: [], updatedAt: '' } : loadTaskContext(recallDir);
+  const incomingRef = opts.clear ? [] : (opts.referencedFiles ?? []);
+  const carry = !opts.clear && (!opts.conversationId || !prevCtx.conversationId || prevCtx.conversationId === opts.conversationId);
+  const referenced = [...new Set(carry ? [...incomingRef, ...prevCtx.referencedFiles] : incomingRef)].filter((f) => !modifiedFiles.includes(f)).slice(0, 10);
 
-  // The Stop hook fires after every agent turn; don't log a duplicate entry when summary + files match.
   if (opts.auto && !opts.clear) {
     const last = parseSessionLogEntries(existingRaw).at(-1);
-    const lastFiles = last?.modifiedFiles ?? [];
-    const sameFiles = lastFiles.length === modifiedFiles.length && lastFiles.every((f, i) => f === modifiedFiles[i]);
-    const sameSummary = last?.summary === cleanSummary || (!summary?.trim() && last?.summary.startsWith('Session '));
-    if (last && sameFiles && sameSummary && incomingReferenced.length === 0) {
+    const sameFiles = last && (last.modifiedFiles?.length ?? 0) === modifiedFiles.length && (last.modifiedFiles ?? []).every((f, i) => f === modifiedFiles[i]);
+    const sameSummary = last && (last.summary === cleanSummary || (!summary?.trim() && last.summary.startsWith('Session ')));
+    if (last && sameFiles && sameSummary && !incomingRef.length) {
       return { timestamp: last.timestamp, summary: last.summary, modifiedFiles, skipped: true };
     }
   }
 
   const activeFileMap = buildActiveFileSymbolMap(root, [...modifiedFiles, ...referenced], recallDir);
-
-  if (opts.clear || incomingReferenced.length > 0 || prevTaskCtx.conversationId !== opts.conversationId) {
-    saveTaskContext(recallDir, {
-      conversationId: opts.conversationId,
-      referencedFiles: referenced,
-      updatedAt: timestamp,
-    });
+  if (opts.clear || incomingRef.length || prevCtx.conversationId !== opts.conversationId) {
+    try { atomicWrite(path.join(recallDir, '.cache', 'task-context.json'), `${JSON.stringify({ conversationId: opts.conversationId, referencedFiles: referenced, updatedAt: timestamp }, null, 2)}\n`); } catch { /* non-fatal */ }
   }
 
   const result: CheckpointResult = {
-    timestamp,
-    summary: cleanSummary,
-    nextSteps: safeNextSteps,
-    modifiedFiles,
-    ...(referenced.length > 0 ? { referencedFiles: referenced } : {}),
-    ...(activeFileMap.length > 0 ? { activeFileMap } : {}),
+    timestamp, summary: cleanSummary, nextSteps, modifiedFiles,
+    ...(referenced.length ? { referencedFiles: referenced } : {}),
+    ...(activeFileMap.length ? { activeFileMap } : {}),
     ...(opts.model ? { model: opts.model } : {}),
   };
-
-  const currentStateFile = resolveInside(recallDir, 'CURRENT_STATE.md');
-  atomicWrite(currentStateFile, buildCurrentStateMarkdown(result));
-
-  fs.mkdirSync(sessionLogDir, { recursive: true });
-
-  const entryLines: string[] = [
+  atomicWrite(resolveInside(recallDir, 'CURRENT_STATE.md'), buildCurrentStateMarkdown(result));
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const entry = [
     `### [${timestamp}] Checkpoint`,
     `- **Summary**: ${cleanSummary}`,
-  ];
-  if (opts.model) {
-    entryLines.push(`- **Model**: ${opts.model}`);
-  }
-  if (result.nextSteps) {
-    entryLines.push(`- **Next**: ${result.nextSteps}`);
-  }
-  if (modifiedFiles.length > 0) {
-    entryLines.push(`- **Modified**: ${modifiedFiles.join(', ')}`);
-  } else if (referenced.length > 0) {
-    entryLines.push(`- **Referenced**: ${referenced.join(', ')}`);
-  }
-  const logEntry = `${entryLines.join('\n')}\n\n`;
-
-  let retentionDays = 14;
-  let maxEntries = 50;
-  try {
-    const cfg = loadConfig(recallDir);
-    if (cfg.retentionDays) retentionDays = cfg.retentionDays;
-    if (cfg.maxLogEntries) maxEntries = cfg.maxLogEntries;
-  } catch {
-    // Non-fatal if config missing or uninitialized
-  }
-  if (opts.retentionDays !== undefined) retentionDays = opts.retentionDays;
-  if (opts.maxEntries !== undefined) maxEntries = opts.maxEntries;
-
-  const existingLog = existingRaw ? existingRaw.trimEnd() : '# Session Log';
-  const combinedLog = `${existingLog}\n\n${logEntry}`;
-  const pruned = pruneSessionLog(combinedLog, { retentionDays, maxEntries });
-  atomicWrite(logFile, pruned.content);
-
-  // Deliberately no agent-file or project-map rewrites here: checkpoints run from a hook after every
-  // session, and mutating always-on agent instructions would invalidate provider prompt caches.
+    ...(opts.model ? [`- **Model**: ${opts.model}`] : []),
+    ...(nextSteps ? [`- **Next**: ${nextSteps}`] : []),
+    ...(modifiedFiles.length ? [`- **Modified**: ${modifiedFiles.join(', ')}`] : referenced.length ? [`- **Referenced**: ${referenced.join(', ')}`] : []),
+  ].join('\n');
+  const combined = `${existingRaw ? existingRaw.trimEnd() : '# Session Log'}\n\n${entry}\n\n`;
+  atomicWrite(logFile, pruneSessionLog(combined, getRetention(recallDir, opts)).content);
   return result;
 }
 
-export function initialCurrentStateMarkdown(): string {
-  return [
-    '# Project State (Ready)',
-    '',
-    `> **Initialized**: ${today()}`,
-    '> **AI AGENTS**: Project initialized. Always prioritize the user\'s immediate prompt.',
-    '',
-    '## Status',
-    'Ready for tasks. No previous work in progress.',
-    '',
-  ].join('\n');
-}
+export const initialCurrentStateMarkdown = (): string =>
+  `# Project State (Ready)\n\n> **Initialized**: ${today()}\n> **AI AGENTS**: Project initialized. Always prioritize the user's immediate prompt.\n\n## Status\nReady for tasks. No previous work in progress.\n`;

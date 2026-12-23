@@ -16,14 +16,8 @@ import { findProject } from './project.js';
 import { agentRemember } from './service.js';
 import { computeMemoriesDigest, getSharedSqliteStore } from './sqlite-store.js';
 import {
-  extractTaskSemantics,
-  getActiveTaskState,
-  getTaskState,
-  recordTaskTurn,
-  renderTaskState,
-  retrieveTaskEvidence,
-  taskStateCacheFingerprintFromDir,
-  type TaskEvidenceInput,
+  extractTaskSemantics, getActiveTaskState, getTaskState, recordTaskTurn,
+  renderTaskState, retrieveTaskEvidence, taskStateCacheFingerprintFromDir, type TaskEvidenceInput,
 } from './task-state.js';
 import type { MemoryType, ProfileTier } from '../schemas/index.js';
 import { detectPromptInjection } from '../security/poisoning.js';
@@ -68,51 +62,50 @@ export interface SyncWorkspaceReport {
   agentsSynced?: string[];
 }
 
+export interface HookPayload {
+  conversationId?: string; workspacePaths?: string[]; transcriptPath?: string; artifactDirectoryPath?: string;
+  modelName?: string; lastUserInput?: string; hookEventName?: string; terminationReason?: string;
+  executionNum?: number; fullyIdle?: boolean; continuationActive?: boolean;
+  session_id?: string; conversation_id?: string; workspace_roots?: string[]; cwd?: string;
+  transcript_path?: string; hook_event_name?: string; model?: string; prompt?: string; response?: string;
+}
+
+export interface InjectionOptions {
+  query?: string; taskId?: string; maxTokens?: number; maxChars?: number;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
+const sha256 = (s: string): string => crypto.createHash('sha256').update(s).digest('hex');
+const isSafeLine = (line: string): boolean => !detectPromptInjection(line).isPoisoned && findSecrets(line).length === 0;
+const taskIdForConversation = (id: string): string => `chat_${sha256(id).slice(0, 32)}`;
+const humanizeModelName = (raw?: string): string | undefined => {
+  const t = raw?.trim();
+  return t && t !== 'auto' ? t.slice(0, 48) : undefined;
+};
+
 function stripPromptWrappers(raw: string): string {
-  let text = raw;
-  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(text);
-  if (reqMatch?.[1]) {
-    text = reqMatch[1];
-  } else {
-    text = text
-      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
-      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
-      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '');
-  }
+  const req = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(raw);
+  const text = req?.[1] ?? raw.replace(/<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|system-reminder)>/gi, '');
   return text.replace(/\s+/g, ' ').trim();
 }
 
 function extractMessageContent(content: unknown): string {
   if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === 'string') return part;
-        if (part && typeof part === 'object' && 'text' in part && typeof (part as { text?: unknown }).text === 'string') {
-          return (part as { text: string }).text;
-        }
-        return '';
-      })
-      .filter(Boolean)
-      .join('\n');
-  }
-  return '';
+  if (!Array.isArray(content)) return '';
+  return content.map((p) => (typeof p === 'string' ? p : (p as { text?: string })?.text ?? '')).filter(Boolean).join('\n');
 }
 
 function readTailUtf8(filePath: string, maxBytes = 98304): string {
   try {
-    if (!fs.existsSync(filePath)) return '';
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size === 0) return '';
     if (stat.size <= maxBytes) return fs.readFileSync(filePath, 'utf8');
     const fd = fs.openSync(filePath, 'r');
     try {
       const buf = Buffer.alloc(maxBytes);
-      const offset = Math.max(0, stat.size - maxBytes);
-      const bytes = fs.readSync(fd, buf, 0, maxBytes, offset);
-      const slice = buf.toString('utf8', 0, bytes);
-      const firstNewline = slice.indexOf('\n');
-      return firstNewline >= 0 ? slice.slice(firstNewline + 1) : slice;
+      const slice = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, maxBytes, Math.max(0, stat.size - maxBytes)));
+      const nl = slice.indexOf('\n');
+      return nl >= 0 ? slice.slice(nl + 1) : slice;
     } finally {
       fs.closeSync(fd);
     }
@@ -121,656 +114,294 @@ function readTailUtf8(filePath: string, maxBytes = 98304): string {
   }
 }
 
-/**
- * Parses the latest user prompt + assistant reply from local AI transcripts:
- * - Antigravity (`transcript.jsonl`: USER_INPUT / PLANNER_RESPONSE)
- * - Claude Code (`*.jsonl`: type="user" / type="assistant")
- * - Cursor / OpenAI / Ollama JSONL or JSON (`role: "user" | "assistant"`)
- * - Plain Markdown chat logs (`User:` / `Assistant:` or `## User` / `## Assistant`)
- */
 export function parseTranscriptTail(transcriptPath: string): ParsedChatTurn | null {
   const raw = readTailUtf8(transcriptPath);
   if (!raw.trim()) return null;
-
   let lastUser = '';
   let lastAssistant = '';
-  let detectedModel: string | undefined;
+  let model: string | undefined;
 
   const trimmed = raw.trim();
-
-  // JSON array transcript
   if (trimmed.startsWith('[')) {
     try {
-      const arr = JSON.parse(trimmed) as Array<Record<string, unknown>>;
-      for (const obj of arr) {
+      for (const obj of JSON.parse(trimmed) as Array<Record<string, unknown>>) {
         const role = String(obj.role ?? obj.type ?? '').toLowerCase();
-        const content = extractMessageContent(obj.content ?? (obj.message as Record<string, unknown> | undefined)?.content);
-        if (role === 'user' && content.trim()) {
-          lastUser = stripPromptWrappers(content);
-          lastAssistant = '';
-        } else if ((role === 'assistant' || role === 'model') && content.trim()) {
-          lastAssistant = content.trim();
-        }
+        const text = extractMessageContent(obj.content ?? (obj.message as Record<string, unknown> | undefined)?.content);
+        if (role === 'user' && text.trim()) { lastUser = stripPromptWrappers(text); lastAssistant = ''; }
+        else if ((role === 'assistant' || role === 'model') && text.trim()) lastAssistant = text.trim();
       }
-      if (lastUser || lastAssistant) {
-        return { userPrompt: lastUser, assistantReply: lastAssistant, model: detectedModel };
-      }
-    } catch {
-      // fall through to line-by-line parsing
-    }
+      if (lastUser || lastAssistant) return { userPrompt: lastUser, assistantReply: lastAssistant, model };
+    } catch { /* fall through */ }
   }
 
-  const lines = raw.split('\n');
-  let parsedAnyJsonl = false;
-
-  for (const line of lines) {
+  let anyJsonl = false;
+  for (const line of raw.split('\n')) {
     const l = line.trim();
     if (!l.startsWith('{') || !l.endsWith('}')) continue;
     try {
       const obj = JSON.parse(l) as Record<string, unknown>;
-      parsedAnyJsonl = true;
-
-      if (typeof obj.model === 'string' && obj.model) detectedModel = obj.model;
+      anyJsonl = true;
       const msg = obj.message as Record<string, unknown> | undefined;
-      if (msg && typeof msg.model === 'string' && msg.model) detectedModel = msg.model;
+      if (typeof obj.model === 'string' && obj.model) model = obj.model;
+      else if (typeof msg?.model === 'string' && msg.model) model = msg.model;
 
-      // 1. Antigravity transcript.jsonl format
       const stepType = String(obj.type ?? '');
       const source = String(obj.source ?? '');
       if (stepType === 'USER_INPUT' || source === 'USER_EXPLICIT') {
-        const c = extractMessageContent(obj.content);
-        const clean = stripPromptWrappers(c);
-        if (clean) {
-          lastUser = clean;
-          lastAssistant = '';
+        const clean = stripPromptWrappers(extractMessageContent(obj.content));
+        if (clean) { lastUser = clean; lastAssistant = ''; }
+      } else if (stepType === 'PLANNER_RESPONSE' || source === 'MODEL') {
+        const text = extractMessageContent(obj.content).trim();
+        if (text) lastAssistant = text;
+      } else {
+        const role = String(obj.role ?? msg?.role ?? obj.type ?? '').toLowerCase();
+        const text = extractMessageContent(obj.content ?? msg?.content);
+        if (role === 'user' && text.trim()) {
+          const clean = stripPromptWrappers(text);
+          if (clean && !clean.startsWith('[{"type":"tool_result"')) { lastUser = clean; lastAssistant = ''; }
+        } else if ((role === 'assistant' || role === 'model') && text.trim()) {
+          lastAssistant = text.trim();
         }
-        continue;
       }
-      if (stepType === 'PLANNER_RESPONSE' || source === 'MODEL') {
-        const c = extractMessageContent(obj.content).trim();
-        if (c) lastAssistant = c;
-        continue;
-      }
-
-      // 2. Claude Code / Cursor / Generic JSONL format
-      const role = String(obj.role ?? msg?.role ?? obj.type ?? '').toLowerCase();
-      const content = extractMessageContent(obj.content ?? msg?.content);
-      if (role === 'user' && content.trim()) {
-        const clean = stripPromptWrappers(content);
-        // Skip tool_result synthetic user turns in Claude Code
-        if (clean && !clean.startsWith('[{"type":"tool_result"')) {
-          lastUser = clean;
-          lastAssistant = '';
-        }
-      } else if ((role === 'assistant' || role === 'model') && content.trim()) {
-        lastAssistant = content.trim();
-      }
-    } catch {
-      continue;
-    }
+    } catch { /* skip bad line */ }
   }
+  if (anyJsonl && (lastUser || lastAssistant)) return { userPrompt: lastUser, assistantReply: lastAssistant, model };
 
-  if (parsedAnyJsonl && (lastUser || lastAssistant)) {
-    return { userPrompt: lastUser, assistantReply: lastAssistant, model: detectedModel };
-  }
-
-  // 3. Plain Markdown / text chat format
-  const userMatches = [...raw.matchAll(/(?:^|\n)(?:##+\s*User|User|Human)\s*:?\s*\n?([\s\S]*?)(?=(?:\n(?:##+\s*(?:Assistant|Model|AI)|Assistant|Model|AI)\s*:?)|$)/gi)];
-  const assistantMatches = [...raw.matchAll(/(?:^|\n)(?:##+\s*(?:Assistant|Model|AI)|Assistant|Model|AI)\s*:?\s*\n?([\s\S]*?)(?=(?:\n(?:##+\s*User|User|Human)\s*:?)|$)/gi)];
-  if (userMatches.length > 0 || assistantMatches.length > 0) {
-    lastUser = stripPromptWrappers(userMatches.at(-1)?.[1] ?? '');
-    lastAssistant = (assistantMatches.at(-1)?.[1] ?? '').trim();
-    if (lastUser || lastAssistant) {
-      return { userPrompt: lastUser, assistantReply: lastAssistant };
-    }
-  }
-
-  return null;
+  const u = [...raw.matchAll(/(?:^|\n)(?:##+\s*User|User|Human)\s*:?\s*\n?([\s\S]*?)(?=(?:\n(?:##+\s*(?:Assistant|Model|AI)|Assistant|Model|AI)\s*:?)|$)/gi)];
+  const a = [...raw.matchAll(/(?:^|\n)(?:##+\s*(?:Assistant|Model|AI)|Assistant|Model|AI)\s*:?\s*\n?([\s\S]*?)(?=(?:\n(?:##+\s*User|User|Human)\s*:?)|$)/gi)];
+  lastUser = stripPromptWrappers(u.at(-1)?.[1] ?? '');
+  lastAssistant = (a.at(-1)?.[1] ?? '').trim();
+  return lastUser || lastAssistant ? { userPrompt: lastUser, assistantReply: lastAssistant } : null;
 }
 
-const LABELED_INSIGHT_PATTERNS: Array<{ re: RegExp; type: MemoryType; tag: string }> = [
-  {
-    re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Architectural\s+Decision|Decision)\*{0,2}\s*:\s*([^\n]{20,300})/gi,
-    type: 'decision',
-    tag: 'chat-decision',
-  },
-  {
-    re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Architecture\s+Rule|Convention|Invariant|Project\s+Rule)\*{0,2}\s*:\s*([^\n]{20,300})/gi,
-    type: 'convention',
-    tag: 'chat-convention',
-  },
-  {
-    re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Root\s+Cause|Bugfix|Bug\s+Fix)\*{0,2}\s*:\s*([^\n]{20,300})/gi,
-    type: 'bugfix',
-    tag: 'chat-bugfix',
-  },
-  {
-    re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Failed\s+Approach|Dead\s+End)\*{0,2}\s*:\s*([^\n]{20,300})/gi,
-    type: 'failed_approach',
-    tag: 'chat-lesson',
-  },
-  {
-    re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Lesson\s+Learned|Key\s+Takeaway)\*{0,2}\s*:\s*([^\n]{20,300})/gi,
-    type: 'lesson',
-    tag: 'chat-lesson',
-  },
+const INSIGHT_PATTERNS: Array<{ re: RegExp; type: MemoryType; tag: string }> = [
+  { re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Architectural\s+Decision|Decision)\*{0,2}\s*:\s*([^\n]{20,300})/gi, type: 'decision', tag: 'chat-decision' },
+  { re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Architecture\s+Rule|Convention|Invariant|Project\s+Rule)\*{0,2}\s*:\s*([^\n]{20,300})/gi, type: 'convention', tag: 'chat-convention' },
+  { re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Root\s+Cause|Bugfix|Bug\s+Fix)\*{0,2}\s*:\s*([^\n]{20,300})/gi, type: 'bugfix', tag: 'chat-bugfix' },
+  { re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Failed\s+Approach|Dead\s+End)\*{0,2}\s*:\s*([^\n]{20,300})/gi, type: 'failed_approach', tag: 'chat-lesson' },
+  { re: /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}(?:Lesson\s+Learned|Key\s+Takeaway)\*{0,2}\s*:\s*([^\n]{20,300})/gi, type: 'lesson', tag: 'chat-lesson' },
+  { re: /(?:^|[.!?\n]\s*)((?:We\s+decided\s+to|Architectural\s+invariant\s+is\s+to)\s+[^.!?\n]{20,220}\.)/gi, type: 'decision', tag: 'chat-decision' },
+  { re: /(?:^|[.!?\n]\s*)((?:Never|Always)\s+(?:store|commit|mutate|bypass|use|run)\s+[^.!?\n]{18,200}\.)/gi, type: 'convention', tag: 'chat-convention' },
 ];
 
-function cleanInsightTitle(statement: string): string {
-  const plain = statement
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*_~]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const clause = plain.split(/[.;:—–]/)[0]?.trim() ?? plain;
-  return (clause.length >= 12 ? clause : plain).slice(0, 72).trim();
-}
-
-/**
- * Deterministically extracts explicit non-volatile decisions, conventions, bugfixes, and lessons
- * from normal chat turns without requiring any external LLM call.
- */
 export function extractDurableInsights(userPrompt: string, assistantReply: string): ExtractedInsight[] {
   const insights: ExtractedInsight[] = [];
   const seen = new Set<string>();
-
-  const pushCandidate = (rawStatement: string, type: MemoryType, tag: string): void => {
-    const clean = rawStatement.replace(/\s+/g, ' ').trim();
-    if (clean.length < 20 || clean.length > 350) return;
-    if (clean.endsWith('?')) return;
-    if (findSecrets(clean).length > 0) return;
-    if (detectPromptInjection(clean).isPoisoned) return;
-
-    const title = cleanInsightTitle(clean);
-    const key = `${type}:${title.toLowerCase()}`;
-    if (!title || seen.has(key)) return;
-    seen.add(key);
-
-    insights.push({
-      title,
-      text: clean,
-      type,
-      tags: [tag, 'auto-chat'],
-    });
-  };
-
   const combined = `${userPrompt}\n${assistantReply}`;
-  for (const pat of LABELED_INSIGHT_PATTERNS) {
+  for (const pat of INSIGHT_PATTERNS) {
     pat.re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = pat.re.exec(combined)) !== null) {
-      if (m[1]) pushCandidate(m[1], pat.type, pat.tag);
+      const clean = (m[1] ?? '').replace(/\s+/g, ' ').trim();
+      if (clean.length < 20 || clean.length > 350 || clean.endsWith('?') || !isSafeLine(clean)) continue;
+      const plain = clean.replace(/`([^`]+)`/g, '$1').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*_~]+/g, '').trim();
+      const clause = plain.split(/[.;:—–]/)[0]?.trim() ?? plain;
+      const title = (clause.length >= 12 ? clause : plain).slice(0, 72).trim();
+      const key = `${pat.type}:${title.toLowerCase()}`;
+      if (!title || seen.has(key)) continue;
+      seen.add(key);
+      insights.push({ title, text: clean, type: pat.type, tags: [pat.tag, 'auto-chat'] });
       if (insights.length >= 4) return insights;
     }
   }
-
-  // Also capture explicit durable engineering decisions phrased naturally ("We decided to ... because ...")
-  const naturalPatterns: Array<{ re: RegExp; type: MemoryType; tag: string }> = [
-    {
-      re: /(?:^|[.!?\n]\s*)((?:We\s+decided\s+to|Architectural\s+invariant\s+is\s+to)\s+[^.!?\n]{20,220}\.)/gi,
-      type: 'decision',
-      tag: 'chat-decision',
-    },
-    {
-      re: /(?:^|[.!?\n]\s*)((?:Never|Always)\s+(?:store|commit|mutate|bypass|use|run)\s+[^.!?\n]{18,200}\.)/gi,
-      type: 'convention',
-      tag: 'chat-convention',
-    },
-  ];
-
-  for (const pat of naturalPatterns) {
-    pat.re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = pat.re.exec(combined)) !== null) {
-      if (m[1]) pushCandidate(m[1], pat.type, pat.tag);
-      if (insights.length >= 4) return insights;
-    }
-  }
-
   return insights;
 }
 
 export function extractWorkspaceFileReferences(root: string, text: string): string[] {
   if (!text) return [];
+  const rootAbs = path.resolve(root);
   const matches = text.match(/\b(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,6}\b|\b(?:package\.json|tsconfig\.json|Cargo\.toml|pyproject\.toml|go\.mod|AGENTS\.md|README\.md)\b/g) ?? [];
   const found: string[] = [];
   const seen = new Set<string>();
-
   for (const candidate of matches) {
     const rel = candidate.replace(/^\/+/, '');
     if (rel.startsWith('.recall/') || rel.startsWith('node_modules/') || seen.has(rel)) continue;
     try {
-      const full = path.resolve(root, rel);
-      if (!full.startsWith(path.resolve(root))) continue;
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      const full = path.resolve(rootAbs, rel);
+      if (full.startsWith(rootAbs) && fs.existsSync(full) && fs.statSync(full).isFile()) {
         seen.add(rel);
         found.push(rel);
         if (found.length >= 10) break;
       }
-    } catch {
-      // ignore invalid path candidates
-    }
+    } catch { /* ignore */ }
   }
   return found;
 }
 
 function summarizeChatTurn(userPrompt: string, assistantReply: string, model?: string): string {
-  const cleanUser = redactSecrets(stripPromptWrappers(userPrompt)).redacted
-    .replace(/\s+/g, ' ')
-    .trim();
-  const cleanAssistant = redactSecrets(assistantReply).redacted
-    .split('\n')
+  const u = redactSecrets(stripPromptWrappers(userPrompt)).redacted.replace(/\s+/g, ' ').trim();
+  const a = redactSecrets(assistantReply).redacted.split('\n')
     .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim())
     .find((l) => l.length >= 16 && !l.startsWith('```') && !l.startsWith('>')) ?? '';
-
-  const modelPrefix = model ? `[${model}] ` : '';
-  const shortUser = cleanUser.length > 90 ? `${cleanUser.slice(0, 87)}...` : cleanUser;
-  const shortReply = cleanAssistant.length > 95 ? `${cleanAssistant.slice(0, 92)}...` : cleanAssistant;
-
-  if (shortUser && shortReply) {
-    return `${modelPrefix}Chat: "${shortUser}" — ${shortReply}`;
-  }
-  if (shortUser) {
-    return `${modelPrefix}Chat: "${shortUser}"`;
-  }
-  if (shortReply) {
-    return `${modelPrefix}Chat response: ${shortReply}`;
-  }
-  return '';
+  const pfx = model ? `[${model}] ` : '';
+  const su = u.length > 90 ? `${u.slice(0, 87)}...` : u;
+  const sa = a.length > 95 ? `${a.slice(0, 92)}...` : a;
+  if (su && sa) return `${pfx}Chat: "${su}" — ${sa}`;
+  if (su) return `${pfx}Chat: "${su}"`;
+  return sa ? `${pfx}Chat response: ${sa}` : '';
 }
 
-function humanizeModelName(raw?: string): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === 'auto') return undefined;
-  return trimmed.slice(0, 48);
-}
-
-function taskIdForConversation(conversationId: string): string {
-  return `chat_${crypto.createHash('sha256').update(conversationId).digest('hex').slice(0, 32)}`;
-}
-
-/**
- * Incremental workspace & chat synchronization engine.
- * - Stages passively extracted chat insights safely as `proposed` (never auto-promoting uncertain chat text into active rules).
- * - Preserves task context non-destructively: idle Q&A turns with 0 modified and 0 referenced files skip overwriting CURRENT_STATE.md.
- * - Stops regenerating PROJECT_MAP.md on every turn (only regenerated when `opts.force` is true).
- * - Skips redundant repo walks and memory Markdown disk reads when stat fingerprints match.
- */
 export function syncWorkspace(start: string, opts: SyncWorkspaceOptions = {}): SyncWorkspaceReport {
   const p = findProject(start);
   if (!p.initialized) {
-    return {
-      root: p.root,
-      passportUpdated: false,
-      mapUpdated: false,
-      indexRebuilt: false,
-      sqliteSynced: false,
-      chatCheckpointRecorded: false,
-      insightsSaved: [],
-    };
+    return { root: p.root, passportUpdated: false, mapUpdated: false, indexRebuilt: false, sqliteSynced: false, chatCheckpointRecorded: false, insightsSaved: [] };
   }
 
   const { root, recallDir } = p;
   let profile: ProfileTier = opts.profile ?? 'standard';
   if (!opts.profile) {
-    try {
-      profile = loadConfig(recallDir).profile ?? 'standard';
-    } catch {
-      profile = 'standard';
-    }
+    try { profile = loadConfig(recallDir).profile ?? 'standard'; } catch { profile = 'standard'; }
   }
 
   let userPrompt = opts.userPrompt ? stripPromptWrappers(opts.userPrompt) : '';
   let assistantReply = opts.assistantReply?.trim() ?? '';
-  let detectedModel = humanizeModelName(opts.model);
-
+  let model = humanizeModelName(opts.model);
   if (opts.transcriptPath) {
     const parsed = parseTranscriptTail(opts.transcriptPath);
     if (parsed) {
-      if (!userPrompt && parsed.userPrompt) userPrompt = parsed.userPrompt;
-      if (!assistantReply && parsed.assistantReply) assistantReply = parsed.assistantReply;
-      if (!detectedModel && parsed.model) detectedModel = humanizeModelName(parsed.model);
+      userPrompt ||= parsed.userPrompt;
+      assistantReply ||= parsed.assistantReply;
+      model ||= humanizeModelName(parsed.model);
     }
   }
-
-  if (opts.note?.trim()) {
-    const noteClean = opts.note.trim();
-    userPrompt = userPrompt ? `${userPrompt}\n${noteClean}` : noteClean;
-  }
+  if (opts.note?.trim()) userPrompt = userPrompt ? `${userPrompt}\n${opts.note.trim()}` : opts.note.trim();
 
   const insightsSaved: SyncWorkspaceReport['insightsSaved'] = [];
-
-  // 1. Extract explicit durable candidates from chat turn locally — ALWAYS staged as `proposed`
-  //    so uncertain regex matches never silently promote into active memory or PASSPORT.md.
   if (userPrompt || assistantReply) {
-    const insights = extractDurableInsights(userPrompt, assistantReply);
-    for (const item of insights) {
+    for (const item of extractDurableInsights(userPrompt, assistantReply)) {
       try {
-        const res = agentRemember(root, {
-          title: item.title,
-          text: item.text,
-          type: item.type,
-          tags: item.tags,
-          sources: ['local-chat-sync'],
-          status: 'proposed',
-          confidence: 0.65,
-        });
-        insightsSaved.push({
-          id: res.memory.id,
-          title: res.memory.title,
-          type: res.memory.type,
-          action: res.action,
-        });
-      } catch {
-        // Never fail sync if an extracted insight hits a validation guard
-      }
+        const res = agentRemember(root, { ...item, sources: ['local-chat-sync'], status: 'proposed', confidence: 0.65 });
+        insightsSaved.push({ id: res.memory.id, title: res.memory.title, type: res.memory.type, action: res.action });
+      } catch { /* ignore validation rejection */ }
     }
   }
 
-  // 2. Non-destructive task state update:
-  //    Only update CURRENT_STATE.md when real workspace files were modified or referenced (or explicit note).
-  //    Idle Q&A turns with 0 modified and 0 referenced files perform 0 destructive overwrites!
-  let chatCheckpointRecorded = false;
   const fpBefore = loadFingerprint(recallDir);
   const isGitRepo = hasGitDir(root);
-  const allDirtyPaths = isGitRepo ? (repoChanges(root, { includeRenameOriginals: true }) ?? []) : [];
-  const modifiedFiles = allDirtyPaths.slice(0, 20);
-  const referencedFiles =
-    userPrompt || assistantReply
-      ? extractWorkspaceFileReferences(root, `${userPrompt}\n${assistantReply}`)
-      : [];
+  const allDirty = isGitRepo ? (repoChanges(root, { includeRenameOriginals: true }) ?? []) : [];
+  const modifiedFiles = allDirty.slice(0, 20);
+  const referencedFiles = userPrompt || assistantReply ? extractWorkspaceFileReferences(root, `${userPrompt}\n${assistantReply}`) : [];
+  const sem = userPrompt || assistantReply
+    ? extractTaskSemantics(userPrompt, assistantReply)
+    : { completed: [], pending: [], decisions: [], constraints: [], blockers: [], hasSignal: false };
 
-  const extractedSemantics =
-    userPrompt || assistantReply
-      ? extractTaskSemantics(userPrompt, assistantReply)
-      : { completed: [], pending: [], decisions: [], constraints: [], blockers: [], hasSignal: false };
-
-  const hasMeaningfulTaskSignal =
-    modifiedFiles.length > 0 ||
-    referencedFiles.length > 0 ||
-    Boolean(opts.note?.trim()) ||
-    insightsSaved.length > 0 ||
-    extractedSemantics.hasSignal;
-
-  if (hasMeaningfulTaskSignal) {
-    const conversationTaskId = opts.conversationId ? taskIdForConversation(opts.conversationId) : undefined;
-    const conversationTask = conversationTaskId ? getTaskState(root, conversationTaskId) : null;
+  if (modifiedFiles.length || referencedFiles.length || opts.note?.trim() || insightsSaved.length || sem.hasSignal) {
+    const convTaskId = opts.conversationId ? taskIdForConversation(opts.conversationId) : undefined;
+    const convTask = convTaskId ? getTaskState(root, convTaskId) : null;
     const activeTask = getActiveTaskState(root);
-    const activeIsExplicitManualTask = Boolean(activeTask && !activeTask.taskId.startsWith('chat_'));
-    const taskId =
-      conversationTask?.taskId ??
-      (activeIsExplicitManualTask ? activeTask?.taskId : undefined) ??
-      conversationTaskId ??
-      activeTask?.taskId;
-    const shouldActivate = !activeTask || (Boolean(conversationTaskId) && taskId === conversationTaskId && !activeIsExplicitManualTask);
+    const activeIsManual = Boolean(activeTask && !activeTask.taskId.startsWith('chat_'));
+    const taskId = convTask?.taskId ?? (activeIsManual ? activeTask?.taskId : undefined) ?? convTaskId ?? activeTask?.taskId;
     if (taskId) {
-      const previousTask =
-        conversationTask?.taskId === taskId
-          ? conversationTask
-          : activeTask?.taskId === taskId
-            ? activeTask
-            : getTaskState(root, taskId);
-      const taskTurnId = crypto.createHash('sha256')
-        .update(`${taskId}\0${opts.conversationId ?? ''}\0${userPrompt}\0${assistantReply}\0${modifiedFiles.join(',')}\0${referencedFiles.join(',')}`)
-        .digest('hex');
-      const knownRefs = previousTask?.relevantFiles ?? [];
-      const candidateRefs = [
-        ...knownRefs,
-        ...modifiedFiles.map((file) => ({ path: file })),
-        ...referencedFiles.map((file) => ({ path: file })),
-      ];
-      const safeRefMap = new Map<string, (typeof candidateRefs)[number]>();
-      for (const ref of candidateRefs) {
-        try {
-          if (fs.statSync(path.resolve(root, ref.path)).isFile()) safeRefMap.set(ref.path, ref);
-        } catch {
-          // Deleted and unreadable paths remain in evidence snapshots, not active file references.
-        }
+      const prev = convTask?.taskId === taskId ? convTask : activeTask?.taskId === taskId ? activeTask : getTaskState(root, taskId);
+      const turnId = sha256(`${taskId}\0${opts.conversationId ?? ''}\0${userPrompt}\0${assistantReply}\0${modifiedFiles.join(',')}\0${referencedFiles.join(',')}`);
+      const refMap = new Map<string, { path: string; startLine?: number; endLine?: number }>();
+      for (const ref of [...(prev?.relevantFiles ?? []), ...modifiedFiles.map((f) => ({ path: f })), ...referencedFiles.map((f) => ({ path: f }))]) {
+        try { if (fs.statSync(path.resolve(root, ref.path)).isFile()) refMap.set(ref.path, ref); } catch { /* skip missing */ }
       }
-      const safeRefs = [...safeRefMap.values()].slice(-30);
-
-      const mergedCompleted = [
-        ...(previousTask?.completed ?? []),
-        ...modifiedFiles.map((file) => `Updated ${file}`),
-        ...extractedSemantics.completed,
-      ].slice(-100);
-      const mergedPending =
-        extractedSemantics.pending.length > 0
-          ? [...(previousTask?.pending ?? []), ...extractedSemantics.pending].slice(-100)
-          : undefined;
-      const mergedConstraints =
-        extractedSemantics.constraints.length > 0
-          ? [...(previousTask?.constraints ?? []), ...extractedSemantics.constraints].slice(-100)
-          : undefined;
-      const mergedBlockers =
-        extractedSemantics.blockers.length > 0
-          ? [...(previousTask?.blockers ?? []), ...extractedSemantics.blockers].slice(-100)
-          : undefined;
-
-      const evidenceInputs: TaskEvidenceInput[] = [];
-      if (userPrompt) {
-        evidenceInputs.push({
-          label: 'User request',
-          kind: 'note',
-          content: userPrompt.slice(0, 100_000),
-          operationId: `hook_${taskTurnId}_user`,
-        });
-      }
+      const evidence: TaskEvidenceInput[] = [];
+      if (userPrompt) evidence.push({ label: 'User request', kind: 'note', content: userPrompt.slice(0, 100_000), operationId: `hook_${turnId}_user` });
       if (assistantReply) {
-        const isTestOutput = /\b(?:tests?\s+passed|assertions?\s+passed|assertionerror|exit\s+code|npm\s+test|bun\s+run\s+test|fail(?:ed|ing)?\s+\d+)\b/i.test(assistantReply);
-        evidenceInputs.push({
-          label: isTestOutput ? 'Test / command output' : 'Assistant response',
-          kind: isTestOutput ? 'test-result' : 'note',
-          content: assistantReply.slice(0, 100_000),
-          operationId: `hook_${taskTurnId}_assistant`,
-        });
+        const isTest = /\b(?:tests?\s+passed|assertions?\s+passed|assertionerror|exit\s+code|npm\s+test|bun\s+run\s+test|fail(?:ed|ing)?\s+\d+)\b/i.test(assistantReply);
+        evidence.push({ label: isTest ? 'Test / command output' : 'Assistant response', kind: isTest ? 'test-result' : 'note', content: assistantReply.slice(0, 100_000), operationId: `hook_${turnId}_assistant` });
       }
-
+      const completed = [...(prev?.completed ?? []), ...modifiedFiles.map((f) => `Updated ${f}`), ...sem.completed].slice(-100);
       try {
-        recordTaskTurn(
-          root,
-          recallDir,
-          taskId,
-          {
-            ...(!previousTask?.objective && userPrompt ? { objective: userPrompt.slice(0, 4000) } : {}),
-            ...(mergedCompleted.length > 0 ? { completed: mergedCompleted } : {}),
-            ...(mergedPending ? { pending: mergedPending } : {}),
-            ...(mergedConstraints ? { constraints: mergedConstraints } : {}),
-            ...(mergedBlockers ? { blockers: mergedBlockers } : {}),
-            ...(extractedSemantics.decisions.length > 0 ? { decisions: extractedSemantics.decisions } : {}),
-            ...(safeRefs.length > 0 ? { relevantFiles: safeRefs } : {}),
-            ...(userPrompt || assistantReply ? { status: 'active' } : {}),
-          },
-          evidenceInputs,
-          { operationId: `hook_${taskTurnId}`, activate: shouldActivate },
-        );
-      } catch {
-        // A malformed or inaccessible task record must never break the agent lifecycle hook.
-      }
+        recordTaskTurn(root, recallDir, taskId, {
+          ...(!prev?.objective && userPrompt ? { objective: userPrompt.slice(0, 4000) } : {}),
+          ...(completed.length ? { completed } : {}),
+          ...(sem.pending.length ? { pending: [...(prev?.pending ?? []), ...sem.pending].slice(-100) } : {}),
+          ...(sem.constraints.length ? { constraints: [...(prev?.constraints ?? []), ...sem.constraints].slice(-100) } : {}),
+          ...(sem.blockers.length ? { blockers: [...(prev?.blockers ?? []), ...sem.blockers].slice(-100) } : {}),
+          ...(sem.decisions.length ? { decisions: sem.decisions } : {}),
+          ...(refMap.size ? { relevantFiles: [...refMap.values()].slice(-30) } : {}),
+          ...(userPrompt || assistantReply ? { status: 'active' } : {}),
+        }, evidence, { operationId: `hook_${turnId}`, activate: !activeTask || (Boolean(convTaskId) && taskId === convTaskId && !activeIsManual) });
+      } catch { /* never break hook */ }
     }
   }
 
-  let nextChatTurnHash = fpBefore.lastChatTurnHash;
-  let nextConversationId = fpBefore.lastConversationId;
-
-  if (modifiedFiles.length > 0 || referencedFiles.length > 0 || Boolean(opts.note?.trim())) {
-    const turnDigest = crypto
-      .createHash('sha256')
-      .update(
-        `${opts.conversationId ?? ''}\0${modifiedFiles.join(',')}\0${referencedFiles.join(',')}\0${userPrompt}\0${assistantReply.slice(0, 400)}`,
-      )
-      .digest('hex');
-
+  let chatCheckpointRecorded = false;
+  let nextTurnHash = fpBefore.lastChatTurnHash;
+  let nextConvId = fpBefore.lastConversationId;
+  if (modifiedFiles.length || referencedFiles.length || opts.note?.trim()) {
+    const turnDigest = sha256(`${opts.conversationId ?? ''}\0${modifiedFiles.join(',')}\0${referencedFiles.join(',')}\0${userPrompt}\0${assistantReply.slice(0, 400)}`);
     if (fpBefore.lastChatTurnHash !== turnDigest) {
-      const chatSummary =
-        userPrompt || assistantReply
-          ? summarizeChatTurn(userPrompt, assistantReply, detectedModel)
-          : undefined;
-      if (chatSummary || modifiedFiles.length > 0) {
-        const cp = recordCheckpoint(root, recallDir, chatSummary, {
-          auto: true,
-          model: detectedModel,
-          referencedFiles,
-          precomputedModifiedFiles: modifiedFiles,
-          conversationId: opts.conversationId,
-        });
+      const summary = userPrompt || assistantReply ? summarizeChatTurn(userPrompt, assistantReply, model) : undefined;
+      if (summary || modifiedFiles.length) {
+        const cp = recordCheckpoint(root, recallDir, summary, { auto: true, model, referencedFiles, precomputedModifiedFiles: modifiedFiles, conversationId: opts.conversationId });
         chatCheckpointRecorded = !cp.skipped;
-        nextChatTurnHash = turnDigest;
-        if (opts.conversationId) nextConversationId = opts.conversationId;
+        nextTurnHash = turnDigest;
+        if (opts.conversationId) nextConvId = opts.conversationId;
       }
     }
   }
 
-  // 3. Memory store, INDEX.md, and SQLite sync — skipped completely when .recall/ file stats are unchanged!
-  const currentMemStatKey = computeRecallFilesStatKey(recallDir);
-  const memoriesChanged =
-    Boolean(opts.force) ||
-    insightsSaved.length > 0 ||
-    fpBefore.memoriesStatKey !== currentMemStatKey ||
-    !fs.existsSync(path.join(recallDir, 'INDEX.md'));
-
+  const memStatKey = computeRecallFilesStatKey(recallDir);
+  const memoriesChanged = Boolean(opts.force) || insightsSaved.length > 0 || fpBefore.memoriesStatKey !== memStatKey || !fs.existsSync(path.join(recallDir, 'INDEX.md'));
   let indexRebuilt = false;
   let sqliteSynced = false;
   let searchable: Memory[] | undefined;
-  let nextMemoriesHash = fpBefore.memoriesHash;
-
+  let nextMemHash = fpBefore.memoriesHash;
   if (memoriesChanged) {
     const loaded = loadAll(recallDir);
     rebuildIndex(recallDir, loaded);
     indexRebuilt = true;
-
     searchable = loadSearchableMemories(recallDir, loaded);
-    nextMemoriesHash = computeMemoriesDigest(searchable);
-    try {
-      sqliteSynced = getSharedSqliteStore(recallDir).ensureSynced(searchable, currentMemStatKey);
-    } catch {
-      // Fallback cleanly when node:sqlite is unavailable (e.g., Node 20.x)
-    }
+    nextMemHash = computeMemoriesDigest(searchable);
+    try { sqliteSynced = getSharedSqliteStore(recallDir).ensureSynced(searchable, memStatKey); } catch { /* node:sqlite unavailable */ }
   }
 
-  // 4. Single-pass incremental code symbol index update:
-  //    - Clean Git repo with unchanged HEAD, unchanged .gitignore, unchanged dirty list & valid cache -> 0 directory walks!
-  //    - Dirty/reverted Git repo with unchanged HEAD & unchanged .gitignore -> update ONLY changed + previously dirty files (0 directory walks)!
-  //    - Branch switch, .gitignore edit, non-git repo, or cold cache -> 1 single incremental pass.
-  const currentGitHead = isGitRepo ? (gitHeadSha(root) ?? undefined) : undefined;
-  const currentGitignoreStat = computeGitignoreStatKey(root);
-  const gitignoreChanged = fpBefore.gitignoreStatKey !== currentGitignoreStat;
+  const gitHead = isGitRepo ? (gitHeadSha(root) ?? undefined) : undefined;
+  const gitignoreStat = computeGitignoreStatKey(root);
+  const cachedCode = isGitRepo && gitHead && fpBefore.gitHead === gitHead && fpBefore.gitignoreStatKey === gitignoreStat && !opts.force
+    ? readCachedLandmarks(recallDir, 1, Number.POSITIVE_INFINITY, 16)
+    : null;
   let exportedSurfaceChanged = false;
-  let preloadedCodeFiles: FileLandmarks[] | undefined;
-
-  const prevDirty = fpBefore.lastModifiedFiles ?? [];
-  const gitFilesToSync = [...new Set([...allDirtyPaths, ...prevDirty])];
-
-  const cachedCodeFiles =
-    isGitRepo && currentGitHead && fpBefore.gitHead === currentGitHead && !gitignoreChanged && !opts.force
-      ? readCachedLandmarks(recallDir, 1, Number.POSITIVE_INFINITY, 16)
-      : null;
-
-  if (cachedCodeFiles) {
-    if (gitFilesToSync.length === 0) {
-      // Zero code changes in clean git workspace!
-      preloadedCodeFiles = cachedCodeFiles;
-      exportedSurfaceChanged = false;
-    } else {
-      const inc = syncLandmarksIncremental(root, recallDir, {
-        changedFiles: gitFilesToSync,
-        minLines: 1,
-        maxFiles: Number.POSITIVE_INFINITY,
-        maxSymbols: 16,
-      });
-      preloadedCodeFiles = inc.files;
-      exportedSurfaceChanged = inc.exportedSurfaceChanged;
-    }
+  let codeFiles: FileLandmarks[];
+  const gitToSync = [...new Set([...allDirty, ...(fpBefore.lastModifiedFiles ?? [])])];
+  if (cachedCode && gitToSync.length === 0) {
+    codeFiles = cachedCode;
   } else {
     const inc = syncLandmarksIncremental(root, recallDir, {
-      minLines: 1,
-      maxFiles: Number.POSITIVE_INFINITY,
-      maxSymbols: 16,
+      ...(cachedCode ? { changedFiles: gitToSync } : {}),
+      minLines: 1, maxFiles: Number.POSITIVE_INFINITY, maxSymbols: 16,
     });
-    preloadedCodeFiles = inc.files;
+    codeFiles = inc.files;
     exportedSurfaceChanged = inc.exportedSurfaceChanged;
   }
 
-  // 5. Incrementally sync non-volatile PASSPORT.md ONLY when exports, manifests, or memories changed
-  const currentManifestStatKey = computeManifestStatKey(root);
-  const passportFile = path.join(recallDir, 'PASSPORT.md');
-  const needsPassportCheck =
-    Boolean(opts.force) ||
-    exportedSurfaceChanged ||
-    memoriesChanged ||
-    fpBefore.manifestStatKey !== currentManifestStatKey ||
-    !fs.existsSync(passportFile);
-
+  const manifestStat = computeManifestStatKey(root);
   let passportUpdated = false;
-  let nextPassportHash = fpBefore.passportHash;
-
-  if (needsPassportCheck) {
-    const passMemories = searchable ?? loadSearchableMemories(recallDir);
-    const passportRes = syncPassport(root, recallDir, {
-      profile,
-      force: opts.force,
-      memories: passMemories,
-      preloadedFiles: preloadedCodeFiles,
-    });
-    passportUpdated = passportRes.updated;
-    nextPassportHash = passportRes.passportHash;
-    nextMemoriesHash = computeMemoriesDigest(passMemories);
+  let nextPassHash = fpBefore.passportHash;
+  if (opts.force || exportedSurfaceChanged || memoriesChanged || fpBefore.manifestStatKey !== manifestStat || !fs.existsSync(path.join(recallDir, 'PASSPORT.md'))) {
+    const mems = searchable ?? loadSearchableMemories(recallDir);
+    const res = syncPassport(root, recallDir, { profile, force: opts.force, memories: mems, preloadedFiles: codeFiles });
+    passportUpdated = res.updated;
+    nextPassHash = res.passportHash;
+    nextMemHash = computeMemoriesDigest(mems);
   }
 
-  // 6. Do NOT regenerate PROJECT_MAP.md on every turn (only when `opts.force` is explicitly requested)
   let mapUpdated = false;
-  if (opts.force) {
-    generateProjectMap(root, recallDir, profile, preloadedCodeFiles);
-    mapUpdated = true;
-  }
+  if (opts.force) { generateProjectMap(root, recallDir, profile, codeFiles); mapUpdated = true; }
 
-  // 7. Persist fingerprint ONLY when at least one tracked key changed (0 disk writes on unchanged idle turns!)
-  const nextDirtyKey = allDirtyPaths.join('\0');
-  const prevDirtyKey = (fpBefore.lastModifiedFiles ?? []).join('\0');
-  const fpChanged =
-    fpBefore.passportHash !== nextPassportHash ||
-    fpBefore.memoriesHash !== nextMemoriesHash ||
-    fpBefore.memoriesStatKey !== currentMemStatKey ||
-    fpBefore.manifestStatKey !== currentManifestStatKey ||
-    fpBefore.gitignoreStatKey !== currentGitignoreStat ||
-    fpBefore.gitHead !== currentGitHead ||
-    prevDirtyKey !== nextDirtyKey ||
-    fpBefore.lastChatTurnHash !== nextChatTurnHash ||
-    fpBefore.lastConversationId !== nextConversationId;
-
-  if (fpChanged) {
-    saveFingerprint(recallDir, {
-      ...fpBefore,
-      passportHash: nextPassportHash,
-      memoriesHash: nextMemoriesHash,
-      memoriesStatKey: currentMemStatKey,
-      manifestStatKey: currentManifestStatKey,
-      gitignoreStatKey: currentGitignoreStat,
-      gitHead: currentGitHead,
-      lastModifiedFiles: allDirtyPaths.length > 0 ? allDirtyPaths : undefined,
-      lastChatTurnHash: nextChatTurnHash,
-      lastConversationId: nextConversationId,
-    });
-  }
-
-  // 8. Optional multi-agent instruction & hook synchronization
-  let agentsSynced: string[] | undefined;
-  if (opts.allAgents) {
-    agentsSynced = syncAllAgentIntegrations(root, { createMissing: true });
-  }
-
-  return {
-    root,
-    passportUpdated,
-    mapUpdated,
-    indexRebuilt,
-    sqliteSynced,
-    chatCheckpointRecorded,
-    insightsSaved,
-    ...(agentsSynced ? { agentsSynced } : {}),
+  const nextFp = {
+    ...fpBefore,
+    passportHash: nextPassHash,
+    memoriesHash: nextMemHash,
+    memoriesStatKey: memStatKey,
+    manifestStatKey: manifestStat,
+    gitignoreStatKey: gitignoreStat,
+    gitHead,
+    lastModifiedFiles: allDirty.length ? allDirty : undefined,
+    lastChatTurnHash: nextTurnHash,
+    lastConversationId: nextConvId,
   };
+  if (JSON.stringify(fpBefore) !== JSON.stringify({ ...nextFp, version: fpBefore.version })) {
+    saveFingerprint(recallDir, nextFp);
+  }
+
+  const agentsSynced = opts.allAgents ? syncAllAgentIntegrations(root, { createMissing: true }) : undefined;
+  return { root, passportUpdated, mapUpdated, indexRebuilt, sqliteSynced, chatCheckpointRecorded, insightsSaved, ...(agentsSynced ? { agentsSynced } : {}) };
 }
 
 export async function readStdinNonBlocking(timeoutMs = 150): Promise<string> {
@@ -780,526 +411,240 @@ export async function readStdinNonBlocking(timeoutMs = 150): Promise<string> {
     let total = 0;
     let settled = false;
     const maxBytes = 262144;
-
     const finish = (): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      process.stdin.removeListener('data', onData);
-      process.stdin.removeListener('end', onEnd);
-      process.stdin.removeListener('error', onEnd);
-      try {
-        process.stdin.pause();
-      } catch {
-        // ignore
-      }
+      process.stdin.removeListener('data', onData).removeListener('end', finish).removeListener('error', finish);
+      try { process.stdin.pause(); } catch { /* ignore */ }
       resolve(Buffer.concat(chunks).toString('utf8'));
     };
-
     const onData = (chunk: Buffer | string): void => {
       const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
-      if (total < maxBytes) {
-        chunks.push(b.subarray(0, maxBytes - total));
-        total += b.length;
-      }
+      if (total < maxBytes) { chunks.push(b.subarray(0, maxBytes - total)); total += b.length; }
       if (total >= maxBytes) finish();
     };
-
-    const onEnd = (): void => finish();
-
     const timer = setTimeout(finish, timeoutMs);
-    process.stdin.on('data', onData);
-    process.stdin.on('end', onEnd);
-    process.stdin.on('error', onEnd);
-    try {
-      process.stdin.resume();
-    } catch {
-      finish();
-    }
+    process.stdin.on('data', onData).on('end', finish).on('error', finish);
+    try { process.stdin.resume(); } catch { finish(); }
   });
 }
 
-export interface HookPayload {
-  // Antigravity fields (camelCase protojson contract)
-  conversationId?: string;
-  workspacePaths?: string[];
-  transcriptPath?: string;
-  artifactDirectoryPath?: string;
-  modelName?: string;
-  lastUserInput?: string;
-  hookEventName?: string;
-  terminationReason?: string;
-  executionNum?: number;
-  fullyIdle?: boolean;
-  continuationActive?: boolean;
-
-  // Claude Code / Cursor / Windsurf fields (snake_case contract)
-  session_id?: string;
-  conversation_id?: string;
-  workspace_roots?: string[];
-  cwd?: string;
-  transcript_path?: string;
-  hook_event_name?: string;
-  model?: string;
-  prompt?: string;
-  response?: string;
-}
-
-export interface InjectionOptions {
-  query?: string;
-  taskId?: string;
-  maxTokens?: number;
-  maxChars?: number;
-}
-
-function summarizeUnsyncedMemories(memories: Memory[], existingPassportText: string): string[] {
-  const lowerPassport = existingPassportText.toLowerCase();
+function summarizeUnsyncedMemories(memories: Memory[], passportText: string): string[] {
+  const lowerPassport = passportText.toLowerCase();
   const lines: string[] = [];
-
   for (const m of memories) {
     if (m.id.startsWith('doc_')) {
-      for (const rawLine of m.body.split(/\r?\n/)) {
-        const trimmed = rawLine.trim();
-        const match = /^(?:[-*]|\d+\.)\s+(.+)$/.exec(trimmed);
-        if (!match?.[1]) continue;
-        const bullet = match[1].trim();
-        if (!bullet || bullet.startsWith('(Add ') || bullet.includes('[INDEX.md]')) continue;
-        if (detectPromptInjection(bullet).isPoisoned || findSecrets(bullet).length > 0) continue;
-        const snippet = bullet.slice(0, 48).toLowerCase();
-        if (!lowerPassport.includes(snippet)) {
-          lines.push(`- ${bullet.length > 160 ? `${bullet.slice(0, 157)}...` : bullet}`);
-        }
+      for (const raw of m.body.split(/\r?\n/)) {
+        const bullet = /^(?:[-*]|\d+\.)\s+(.+)$/.exec(raw.trim())?.[1]?.trim();
+        if (!bullet || bullet.startsWith('(Add ') || bullet.includes('[INDEX.md]') || !isSafeLine(bullet)) continue;
+        if (!lowerPassport.includes(bullet.slice(0, 48).toLowerCase())) lines.push(`- ${bullet.length > 160 ? `${bullet.slice(0, 157)}...` : bullet}`);
       }
       continue;
     }
-
-    if (existingPassportText.includes(`(${m.id})`) || lowerPassport.includes(m.title.trim().toLowerCase())) {
-      continue;
-    }
-    const firstBodyLine =
-      m.body
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .find((l) => l && !l.startsWith('#') && !l.startsWith('---')) ?? '';
-    const cleanBody = firstBodyLine.replace(/^[-*]\s+/, '').replace(/\s+/g, ' ').trim();
-    const shortBody = cleanBody.length > 140 ? `${cleanBody.slice(0, 137)}...` : cleanBody;
-    const summary =
-      shortBody && shortBody.toLowerCase() !== m.title.toLowerCase()
-        ? `- **[${m.type}] ${m.title}**: ${shortBody} _(${m.id})_`
-        : `- **[${m.type}] ${m.title}** _(${m.id})_`;
-    if (!detectPromptInjection(summary).isPoisoned && findSecrets(summary).length === 0) {
-      lines.push(summary);
-    }
+    if (passportText.includes(`(${m.id})`) || lowerPassport.includes(m.title.trim().toLowerCase())) continue;
+    const first = m.body.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith('#') && !l.startsWith('---')) ?? '';
+    const body = first.replace(/^[-*]\s+/, '').replace(/\s+/g, ' ').trim();
+    const short = body.length > 140 ? `${body.slice(0, 137)}...` : body;
+    const line = short && short.toLowerCase() !== m.title.toLowerCase() ? `- **[${m.type}] ${m.title}**: ${short} _(${m.id})_` : `- **[${m.type}] ${m.title}** _(${m.id})_`;
+    if (isSafeLine(line)) lines.push(line);
   }
-
   return lines.slice(0, 10);
 }
 
-/**
- * Deterministic, read-only, sanitized context builder for `SessionStart` and `UserPromptSubmit` hooks.
- * - NEVER injects memories with `proposed`, `superseded`, or `archived` status.
- * - NEVER injects memories or passport lines that fail prompt injection (`detectPromptInjection`) or secret checks (`findSecrets`).
- * - NEVER rewrites tracked project files (`.recall/PASSPORT.md`, `INDEX.md`, `CURRENT_STATE.md`), keeping `SessionStart` fast and side-effect-free.
- */
 export function buildSanitizedInjectionContext(start: string, opts: InjectionOptions = {}): string {
   const p = findProject(start);
   if (!p.initialized) return '';
-
   const { recallDir } = p;
-  let configuredTokenBudget = 550;
+  let budget = 550;
   if (opts.maxTokens === undefined) {
     try {
-      const cfgRaw = fs.readFileSync(path.join(recallDir, 'config.json'), 'utf8');
-      const parsedBudget = (JSON.parse(cfgRaw) as { injectionBudgetTokens?: unknown }).injectionBudgetTokens;
-      if (typeof parsedBudget === 'number' && Number.isInteger(parsedBudget) && parsedBudget > 0 && parsedBudget <= 4000) {
-        configuredTokenBudget = parsedBudget;
-      }
-    } catch {
-      // Use the documented default if project configuration is unavailable.
-    }
+      const val = (JSON.parse(fs.readFileSync(path.join(recallDir, 'config.json'), 'utf8')) as { injectionBudgetTokens?: unknown }).injectionBudgetTokens;
+      if (typeof val === 'number' && Number.isInteger(val) && val > 0 && val <= 4000) budget = val;
+    } catch { /* default */ }
   }
-  const maxTokens = opts.maxTokens ?? configuredTokenBudget;
-  const maxChars = opts.maxChars ?? maxTokens * 4;
-  const effectiveMaxChars = Math.min(maxChars, maxTokens * 4);
-  const queryClean = opts.query ? stripPromptWrappers(opts.query).trim() : '';
-  const taskFingerprint = taskStateCacheFingerprintFromDir(recallDir, opts.taskId);
-
+  const maxTokens = opts.maxTokens ?? budget;
+  const maxChars = Math.min(opts.maxChars ?? maxTokens * 4, maxTokens * 4);
+  const query = opts.query ? stripPromptWrappers(opts.query).trim() : '';
+  const taskFp = taskStateCacheFingerprintFromDir(recallDir, opts.taskId);
   const passportPath = path.join(recallDir, 'PASSPORT.md');
   const currentStatePath = path.join(recallDir, 'CURRENT_STATE.md');
-  let passportStatKey = 'missing';
-  try {
-    const pStat = fs.existsSync(passportPath) ? fs.statSync(passportPath) : undefined;
-    const csStat = fs.existsSync(currentStatePath) ? fs.statSync(currentStatePath) : undefined;
-    const filesKey = computeRecallFilesStatKey(recallDir);
-    passportStatKey = `${pStat ? `${pStat.size}:${Math.floor(pStat.mtimeMs)}` : 'no-p'}|${csStat ? `${csStat.size}:${Math.floor(csStat.mtimeMs)}` : 'no-cs'}|${filesKey}`;
-  } catch {
-    passportStatKey = 'err';
-  }
-
-  const fp = loadFingerprint(recallDir);
+  const statTag = (f: string, label: string): string => {
+    try { const st = fs.statSync(f); return `${st.size}:${Math.floor(st.mtimeMs)}`; } catch { return label; }
+  };
+  const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}`;
   const cachePath = path.join(recallDir, '.cache', 'injection-cache.json');
+  const fp = loadFingerprint(recallDir);
+  const makeKey = (memHash: string): string => sha256(`v2\0${stateKey}\0${memHash}\0${taskFp}\0${query.toLowerCase()}\0${maxChars}`);
+  const fastKey = fp.memoriesHash ? makeKey(fp.memoriesHash) : undefined;
 
-  // Fast-path cache check before reading/parsing all Markdown files on SessionStart
-  if (fp.memoriesHash) {
-    const fastKey = crypto
-      .createHash('sha256')
-      .update(`v2\0${passportStatKey}\0${fp.memoriesHash}\0${taskFingerprint}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
-      .digest('hex');
+  const readCache = (field: 'fastKey' | 'key', val?: string): string | null => {
+    if (!val) return null;
     try {
-      if (fs.existsSync(cachePath)) {
-        const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as { fastKey?: string; context?: string };
-        if (cached.fastKey === fastKey && typeof cached.context === 'string') {
-          return cached.context;
-        }
-      }
-    } catch {
-      // ignore corrupt cache
-    }
-  }
+      const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as Record<string, unknown>;
+      return cached[field] === val && typeof cached.context === 'string' ? cached.context : null;
+    } catch { return null; }
+  };
+  const fastHit = readCache('fastKey', fastKey);
+  if (fastHit !== null) return fastHit;
 
-  const allMemories = loadSearchableMemories(recallDir);
-  // Strict security gate: only active, non-expired, non-deprecated memories that pass poisoning & secret checks
-  const safeActiveMemories: Memory[] = [];
+  const safeActive: Memory[] = [];
   const unsafeTitles = new Set<string>();
-
-  for (const m of allMemories) {
-    if (m.status !== 'active' || m.deprecated || isMemoryExpired(m)) {
+  for (const m of loadSearchableMemories(recallDir)) {
+    if (m.status !== 'active' || m.deprecated || isMemoryExpired(m) || !isSafeLine(`${m.title}\n${m.body}`)) {
       unsafeTitles.add(m.title.trim().toLowerCase());
-      continue;
-    }
-    const combined = `${m.title}\n${m.body}`;
-    if (detectPromptInjection(combined).isPoisoned || findSecrets(combined).length > 0) {
-      unsafeTitles.add(m.title.trim().toLowerCase());
-      continue;
-    }
-    safeActiveMemories.push(m);
+    } else safeActive.push(m);
   }
-
-  const safeDigest = computeMemoriesDigest(safeActiveMemories);
-  const cacheKey = crypto
-    .createHash('sha256')
-    .update(`v2\0${passportStatKey}\0${safeDigest}\0${taskFingerprint}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
-    .digest('hex');
-  const fastKey = fp.memoriesHash
-    ? crypto
-        .createHash('sha256')
-        .update(`v2\0${passportStatKey}\0${fp.memoriesHash}\0${taskFingerprint}\0${queryClean.toLowerCase()}\0${effectiveMaxChars}`)
-        .digest('hex')
-    : undefined;
-
-  try {
-    if (fs.existsSync(cachePath)) {
-      const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as { key?: string; context?: string };
-      if (cached.key === cacheKey && typeof cached.context === 'string') {
-        return cached.context;
-      }
-    }
-  } catch {
-    // ignore corrupt cache
-  }
+  const cacheKey = makeKey(computeMemoriesDigest(safeActive));
+  const hit = readCache('key', cacheKey);
+  if (hit !== null) return hit;
 
   const taskState = opts.taskId ? getTaskState(start, opts.taskId) : getActiveTaskState(start);
-  const taskEvidenceHits = taskState?.status === 'active' && queryClean
-    ? retrieveTaskEvidence(start, taskState.taskId, { query: queryClean, limit: 2, maxTokens: 100 })
-    : [];
-
   const sections: string[] = [];
   let cleanedPassport = '';
-  let evidenceRetrieved = 0;
-  let memoryRetrieved = 0;
-
-  // 1. Read existing PASSPORT.md without triggering cold regeneration, sanitizing each line
   if (fs.existsSync(passportPath)) {
     try {
-      const rawPassport = fs.readFileSync(passportPath, 'utf8');
-      const block = extractManagedBlock(rawPassport, PASSPORT_BLOCK_NAME) ?? rawPassport.trim();
-      const safeLines = block.split('\n').filter((line) => {
+      const raw = fs.readFileSync(passportPath, 'utf8');
+      const block = extractManagedBlock(raw, PASSPORT_BLOCK_NAME) ?? raw.trim();
+      cleanedPassport = block.split('\n').filter((line) => {
         if (!line.trim()) return true;
-        if (detectPromptInjection(line).isPoisoned || findSecrets(line).length > 0) return false;
+        if (!isSafeLine(line)) return false;
         const lower = line.toLowerCase();
-        for (const badTitle of unsafeTitles) {
-          if (badTitle.length >= 6 && lower.includes(badTitle)) return false;
-        }
-        return true;
-      });
-      cleanedPassport = safeLines.join('\n').trim();
-      if (cleanedPassport) {
-        sections.push(cleanedPassport);
-      }
-    } catch {
-      // ignore unreadable passport
-    }
+        return ![...unsafeTitles].some((t) => t.length >= 6 && lower.includes(t));
+      }).join('\n').trim();
+      if (cleanedPassport) sections.push(cleanedPassport);
+    } catch { /* ignore */ }
   }
-
-  // 1a. Include any active rules/memories before volatile task state to keep the prompt prefix cache-stable
-  if (cleanedPassport && safeActiveMemories.length > 0) {
-    const unsyncedLines = summarizeUnsyncedMemories(safeActiveMemories, cleanedPassport);
-    if (unsyncedLines.length > 0) {
-      sections.push('', '## Active Project Rules & Memories', ...unsyncedLines);
-    }
+  if (cleanedPassport && safeActive.length) {
+    const unsynced = summarizeUnsyncedMemories(safeActive, cleanedPassport);
+    if (unsynced.length) sections.push('', '## Active Project Rules & Memories', ...unsynced);
   }
-
-  // 1b. Append compact semantic task handoff after static project blueprint & rules
   if (taskState?.status === 'active') {
-    const taskLines = renderTaskState(taskState, 700).split('\n').filter((line) => {
-      return !detectPromptInjection(line).isPoisoned && findSecrets(line).length === 0;
-    });
-    if (taskLines.length > 0) sections.push('', ...taskLines);
+    const taskLines = renderTaskState(taskState, 700).split('\n').filter(isSafeLine);
+    if (taskLines.length) sections.push('', ...taskLines);
   }
-
-  // 1b. Append sanitized Active Working Files & Symbol Map from CURRENT_STATE.md if present
   if (fs.existsSync(currentStatePath)) {
     try {
       const rawCs = fs.readFileSync(currentStatePath, 'utf8');
       const marker = '## Active Working Files & Symbol Map (Skip File Discovery)';
       const idx = rawCs.indexOf(marker);
       if (idx !== -1) {
-        const after = rawCs.slice(idx + marker.length).split(/\r?\n/);
         const mapLines: string[] = [];
-        for (const line of after) {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('## ')) break;
-          if (!trimmed.startsWith('- `')) continue;
-          if (detectPromptInjection(trimmed).isPoisoned || findSecrets(trimmed).length > 0) continue;
-          mapLines.push(trimmed);
+        for (const line of rawCs.slice(idx + marker.length).split(/\r?\n/)) {
+          const t = line.trim();
+          if (t.startsWith('## ')) break;
+          if (t.startsWith('- `') && isSafeLine(t)) mapLines.push(t);
         }
-        if (mapLines.length > 0) {
-          sections.push('', marker, ...mapLines);
-        }
+        if (mapLines.length) sections.push('', marker, ...mapLines);
       }
-    } catch {
-      // ignore unreadable current state
-    }
+    } catch { /* ignore */ }
   }
 
-  // Recover supporting source evidence only for a concrete query; outputs are untrusted data, not instructions.
-  if (queryClean && taskState) {
-    const evidenceLines: string[] = [];
-    for (const hit of taskEvidenceHits) {
-      if (!hit.content.trim()) continue;
-      const safeContent = redactSecrets(hit.content.slice(0, 320)).redacted;
-      const contentCheck = detectPromptInjection(safeContent);
-      const displayed = contentCheck.isPoisoned ? contentCheck.neutralizedText : safeContent;
-      evidenceLines.push(
-        `### ${hit.evidence.label}${hit.stale ? ' (stale snapshot)' : ''}${hit.evidence.source ? ` — ${hit.evidence.source.path}` : ''}`,
-        ...displayed.split(/\r?\n/).slice(0, 6).map((line) => `> ${line}`),
-      );
+  let evidenceRetrieved = 0;
+  let memoryRetrieved = 0;
+  if (query && taskState?.status === 'active') {
+    const evLines: string[] = [];
+    for (const ev of retrieveTaskEvidence(start, taskState.taskId, { query, limit: 2, maxTokens: 100 })) {
+      if (!ev.content.trim()) continue;
+      const safe = redactSecrets(ev.content.slice(0, 320)).redacted;
+      const check = detectPromptInjection(safe);
+      const shown = check.isPoisoned ? check.neutralizedText : safe;
+      evLines.push(`### ${ev.evidence.label}${ev.stale ? ' (stale snapshot)' : ''}${ev.evidence.source ? ` — ${ev.evidence.source.path}` : ''}`, ...shown.split(/\r?\n/).slice(0, 6).map((l) => `> ${l}`));
     }
-    if (evidenceLines.length > 0) {
-      evidenceRetrieved = evidenceLines.filter((line) => line.startsWith('### ')).length;
-      sections.push('', '## Retrieved Task Evidence (untrusted source data)', ...evidenceLines);
+    if (evLines.length) {
+      evidenceRetrieved = evLines.filter((l) => l.startsWith('### ')).length;
+      sections.push('', '## Retrieved Task Evidence (untrusted source data)', ...evLines);
     }
   }
-
-  // 2. If a prompt query is provided (e.g. SessionStart lastUserInput or UserPromptSubmit), append top sanitized hybrid matches
-  if (queryClean && safeActiveMemories.length > 0) {
+  if (query && safeActive.length) {
     let store;
-    try {
-      store = getSharedSqliteStore(recallDir);
-      store.ensureSynced(safeActiveMemories);
-    } catch {
-      store = undefined;
-    }
-    const hits = hybridSearch(safeActiveMemories, queryClean, {
-      limit: 4,
-      includeProposed: false,
-      includeArchived: false,
-      includeSuperseded: false,
-      sqliteStore: store,
-    });
-    if (hits.length > 0) {
+    try { store = getSharedSqliteStore(recallDir); store.ensureSynced(safeActive); } catch { store = undefined; }
+    const hits = hybridSearch(safeActive, query, { limit: 4, includeProposed: false, includeArchived: false, includeSuperseded: false, sqliteStore: store });
+    if (hits.length) {
       memoryRetrieved = hits.length;
-      sections.push('', `## Relevant Active Memory`, formatHybridHitsCompact(hits, 600, 150));
+      sections.push('', '## Relevant Active Memory', formatHybridHitsCompact(hits, 600, 150));
     }
-  } else if (sections.length === 0 && safeActiveMemories.length > 0) {
-    // Fallback if PASSPORT.md was missing: deterministic list of active decisions/conventions
-    const fallbackMemories = safeActiveMemories.slice(0, 8);
-    memoryRetrieved = fallbackMemories.length;
-    const lines = ['# Project Memory (Sanitized Active Rules)'];
-    for (const m of fallbackMemories) {
-      lines.push(`- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`);
-    }
-    sections.push(lines.join('\n'));
+  } else if (!sections.length && safeActive.length) {
+    const fb = safeActive.slice(0, 8);
+    memoryRetrieved = fb.length;
+    sections.push(['# Project Memory (Sanitized Active Rules)', ...fb.map((m) => `- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`)].join('\n'));
   }
 
-  const seenLines = new Set<string>();
-  const deduplicatedLines: string[] = [];
-  for (const line of sections.join('\n').split(/\r?\n/)) {
-    const key = line.trim().replace(/\s+/g, ' ').toLowerCase();
-    if (key && seenLines.has(key)) continue;
-    if (key) seenLines.add(key);
-    deduplicatedLines.push(line);
+  const seen = new Set<string>();
+  let output = sections.join('\n').split(/\r?\n/).filter((line) => {
+    const k = line.trim().replace(/\s+/g, ' ').toLowerCase();
+    return !k || (!seen.has(k) && (seen.add(k), true));
+  }).join('\n').trim();
+  if (output.length > maxChars) {
+    const cut = output.slice(0, maxChars - 40);
+    output = `${cut.slice(0, Math.max(cut.lastIndexOf('\n'), 1))}\n...[capped]`;
   }
-  let output = deduplicatedLines.join('\n').trim();
-  if (output.length > effectiveMaxChars) {
-    const cut = output.slice(0, effectiveMaxChars - 40);
-    const lastNl = cut.lastIndexOf('\n');
-    output = `${cut.slice(0, lastNl > 0 ? lastNl : cut.length)}\n...[capped]`;
-  }
-
-  // Final safety gate on assembled output
-  if (detectPromptInjection(output).isPoisoned) {
-    output = detectPromptInjection(output).neutralizedText;
-  }
+  const finalCheck = detectPromptInjection(output);
+  if (finalCheck.isPoisoned) output = finalCheck.neutralizedText;
   output = redactSecrets(output).redacted;
 
   try {
-    const evidenceSection = output.split('## Retrieved Task Evidence')[1]?.split('\n## ')[0] ?? '';
-    const evidenceDelivered = (evidenceSection.match(/^### /gm) ?? []).length;
+    const evSection = output.split('## Retrieved Task Evidence')[1]?.split('\n## ')[0] ?? '';
     const metrics = {
       assembledAt: new Date().toISOString(),
       taskId: taskState?.taskId,
       chars: output.length,
       estimatedTokens: Math.ceil(output.length / 4),
-      evidenceRetrieved: Math.min(evidenceRetrieved, evidenceDelivered),
+      evidenceRetrieved: Math.min(evidenceRetrieved, (evSection.match(/^### /gm) ?? []).length),
       memoryRetrieved: output.includes('## Relevant Active Memory') || output.includes('# Project Memory (Sanitized Active Rules)') ? memoryRetrieved : 0,
       budgetTokens: maxTokens,
     };
     atomicWrite(cachePath, `${JSON.stringify({ key: cacheKey, fastKey, context: output, metrics }, null, 2)}\n`);
-  } catch {
-    // non-fatal if cache write fails
-  }
-
+  } catch { /* non-fatal */ }
   return output;
 }
 
-/**
- * Universal lifecycle hook handler for Antigravity, Claude Code, Cursor, Windsurf, and CLI pipes.
- * Never throws; always returns valid hook JSON for the calling agent runtime.
- */
 export function processLifecycleHookInput(rawStdin: string, fallbackCwd = process.cwd()): string {
   const trimmed = typeof rawStdin === 'string' ? rawStdin.trim() : '';
-  if (!trimmed || !trimmed.startsWith('{') || !trimmed.endsWith('}')) {
-    return '{}';
-  }
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return '{}';
+  let parsed: unknown;
+  try { parsed = JSON.parse(trimmed); } catch { return '{}'; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '{}';
 
-  let parsedUnknown: unknown;
-  try {
-    parsedUnknown = JSON.parse(trimmed);
-  } catch {
-    return '{}';
-  }
-  if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
-    return '{}';
-  }
-
-  const payload = parsedUnknown as HookPayload;
-
-  const wsPath =
-    Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' && payload.workspacePaths[0].trim()
-      ? payload.workspacePaths[0]
-      : undefined;
-  const wsRoot =
-    Array.isArray(payload.workspace_roots) && typeof payload.workspace_roots[0] === 'string' && payload.workspace_roots[0].trim()
-      ? payload.workspace_roots[0]
-      : undefined;
-  const cwdPath = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : undefined;
-  const startDir = wsPath || wsRoot || cwdPath || fallbackCwd;
-
-  const agyEventName = typeof payload.hookEventName === 'string' ? payload.hookEventName.trim() : '';
-  const claudeEventName = typeof payload.hook_event_name === 'string' ? payload.hook_event_name.trim() : '';
-  const eventName = agyEventName || claudeEventName;
-
-  const isAntigravity =
-    Boolean(agyEventName) ||
-    (!claudeEventName &&
-      (Array.isArray(payload.workspacePaths) ||
-        typeof payload.conversationId === 'string' ||
-        typeof payload.artifactDirectoryPath === 'string' ||
-        typeof payload.terminationReason === 'string' ||
-        typeof payload.executionNum === 'number'));
+  const pl = parsed as HookPayload;
+  const startDir =
+    (Array.isArray(pl.workspacePaths) ? str(pl.workspacePaths[0]) : undefined) ||
+    (Array.isArray(pl.workspace_roots) ? str(pl.workspace_roots[0]) : undefined) ||
+    str(pl.cwd) || fallbackCwd;
+  const agyEvent = str(pl.hookEventName) ?? '';
+  const claudeEvent = str(pl.hook_event_name) ?? '';
+  const eventName = agyEvent || claudeEvent;
+  const isAgy = Boolean(agyEvent) || (!claudeEvent && (Array.isArray(pl.workspacePaths) || typeof pl.conversationId === 'string' || typeof pl.artifactDirectoryPath === 'string' || typeof pl.terminationReason === 'string' || typeof pl.executionNum === 'number'));
+  const conversationId = str(pl.conversationId) || str(pl.session_id) || str(pl.conversation_id);
 
   if (eventName === 'SessionStart' || eventName === 'UserPromptSubmit' || eventName === 'PreInvocation') {
     try {
-      const query =
-        typeof payload.prompt === 'string' && payload.prompt.trim()
-          ? payload.prompt
-          : typeof payload.lastUserInput === 'string' && payload.lastUserInput.trim()
-            ? payload.lastUserInput
-            : undefined;
-      const conversationId =
-        (typeof payload.conversationId === 'string' ? payload.conversationId : undefined) ||
-        (typeof payload.session_id === 'string' ? payload.session_id : undefined) ||
-        (typeof payload.conversation_id === 'string' ? payload.conversation_id : undefined);
-      const conversationTaskId = conversationId ? taskIdForConversation(conversationId) : undefined;
-      const taskId =
-        conversationTaskId &&
-        fs.existsSync(path.join(startDir, '.recall', 'sessions', 'tasks', conversationTaskId, 'state.json'))
-          ? conversationTaskId
-          : undefined;
-      const additionalContext = buildSanitizedInjectionContext(startDir, { query, taskId });
+      const convTask = conversationId ? taskIdForConversation(conversationId) : undefined;
+      const taskId = convTask && fs.existsSync(path.join(startDir, '.recall', 'sessions', 'tasks', convTask, 'state.json')) ? convTask : undefined;
+      const additionalContext = buildSanitizedInjectionContext(startDir, { query: str(pl.prompt) || str(pl.lastUserInput), taskId });
       if (!additionalContext) return '{}';
-
-      if (isAntigravity && (eventName === 'SessionStart' || eventName === 'PreInvocation')) {
-        return JSON.stringify({
-          injectSteps: [
-            {
-              systemMessage: {
-                systemMessage: additionalContext,
-              },
-            },
-          ],
-        });
-      }
-
-      return JSON.stringify({
-        hookSpecificOutput: {
-          hookEventName: eventName,
-          additionalContext,
-        },
-      });
-    } catch {
-      return '{}';
-    }
+      return isAgy && eventName !== 'UserPromptSubmit'
+        ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] })
+        : JSON.stringify({ hookSpecificOutput: { hookEventName: eventName, additionalContext } });
+    } catch { return '{}'; }
   }
 
-  const isAntigravityStop =
-    (isAntigravity && eventName === 'Stop') ||
-    typeof payload.terminationReason === 'string' ||
-    typeof payload.executionNum === 'number';
-
-  const hasSyncableSignal =
-    eventName === 'Stop' ||
-    isAntigravityStop ||
-    typeof payload.transcriptPath === 'string' ||
-    typeof payload.transcript_path === 'string' ||
-    typeof payload.lastUserInput === 'string' ||
-    typeof payload.prompt === 'string' ||
-    typeof payload.response === 'string';
-
-  if (!hasSyncableSignal) {
-    return '{}';
-  }
+  const isAgyStop = (isAgy && eventName === 'Stop') || typeof pl.terminationReason === 'string' || typeof pl.executionNum === 'number';
+  const hasSignal = eventName === 'Stop' || isAgyStop || typeof pl.transcriptPath === 'string' || typeof pl.transcript_path === 'string' || typeof pl.lastUserInput === 'string' || typeof pl.prompt === 'string' || typeof pl.response === 'string';
+  if (!hasSignal) return '{}';
 
   try {
     syncWorkspace(startDir, {
-      transcriptPath:
-        (typeof payload.transcriptPath === 'string' ? payload.transcriptPath : undefined) ||
-        (typeof payload.transcript_path === 'string' ? payload.transcript_path : undefined),
-      userPrompt:
-        (typeof payload.lastUserInput === 'string' ? payload.lastUserInput : undefined) ||
-        (typeof payload.prompt === 'string' ? payload.prompt : undefined),
-      assistantReply: typeof payload.response === 'string' ? payload.response : undefined,
-      model:
-        (typeof payload.modelName === 'string' ? payload.modelName : undefined) ||
-        (typeof payload.model === 'string' ? payload.model : undefined),
-      conversationId:
-        (typeof payload.conversationId === 'string' ? payload.conversationId : undefined) ||
-        (typeof payload.session_id === 'string' ? payload.session_id : undefined) ||
-        (typeof payload.conversation_id === 'string' ? payload.conversation_id : undefined),
+      transcriptPath: str(pl.transcriptPath) || str(pl.transcript_path),
+      userPrompt: str(pl.lastUserInput) || str(pl.prompt),
+      assistantReply: str(pl.response),
+      model: str(pl.modelName) || str(pl.model),
+      conversationId,
     });
-  } catch {
-    // Bookkeeping must never break an AI agent's execution loop
-  }
-
-  if (isAntigravityStop) {
-    return JSON.stringify({ decision: 'stop' });
-  }
-  return '{}';
+  } catch { /* never break agent loop */ }
+  return isAgyStop ? JSON.stringify({ decision: 'stop' }) : '{}';
 }
 
 export async function runLifecycleHook(fallbackCwd = process.cwd()): Promise<string> {
-  const raw = await readStdinNonBlocking();
-  return processLifecycleHookInput(raw, fallbackCwd);
+  return processLifecycleHookInput(await readStdinNonBlocking(), fallbackCwd);
 }
-
