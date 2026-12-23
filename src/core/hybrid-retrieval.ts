@@ -1,11 +1,8 @@
 import type { Memory } from './memory.js';
 import type { MemoryType } from '../schemas/index.js';
 import { isMemoryExpired } from './conflict.js';
-import { cosineSimilarity, getOrGenerateEmbedding } from './embeddings.js';
 import { stem, stemCandidates, tokenize } from './retrieval.js';
 import type { SqliteMemoryStore } from './sqlite-store.js';
-
-export type FusionMode = 'minmax' | 'rrf' | 'raw';
 
 export interface HybridSearchOptions {
   limit?: number;
@@ -18,9 +15,6 @@ export interface HybridSearchOptions {
   includeSuperseded?: boolean;
   minScore?: number;
   sqliteStore?: SqliteMemoryStore;
-  fusionMode?: FusionMode;
-  /** Disable 64-dim MD5 feature-hash vector similarity channel. */
-  disableVector?: boolean;
 }
 
 export interface HybridSearchHit {
@@ -29,7 +23,6 @@ export interface HybridSearchHit {
   scoreBreakdown: {
     exactMatch: number;
     bm25: number;
-    vectorSimilarity: number;
     recency: number;
     confidenceMultiplier: number;
     expansion?: number;
@@ -231,23 +224,15 @@ export function hybridSearch(
   const matchers = tokens.map(compileTokenMatcher);
   const identifiers = extractTechnicalIdentifiers(qTrim);
   const qLower = qTrim.toLowerCase();
-  const fusionMode: FusionMode = opts.fusionMode ?? 'minmax';
-  // 64-dim MD5 feature-hash vectors are disabled by default after 2-dataset ablation showed
-  // 0% Recall@1/Recall@3/MRR gain over Identifier + FTS5 BM25 + Corpus Co-Occurrence.
-  // Pass `disableVector: false` explicitly to opt back into the 64-dim MD5 vector channel.
-  const useVector = opts.disableVector === false;
 
-  // 1. Precompute query dense embedding only when vector channel is explicitly enabled
-  const queryEmbedding = useVector ? getOrGenerateEmbedding(qTrim).vector : null;
-
-  // 2. Corpus-derived query expansion from the user's own active memories
+  // 1. Corpus-derived query expansion from the user's own active memories
   const expandedMap = expandQueryFromCorpus(memories, tokens);
   const expandedMatchers = [...expandedMap.entries()].map(([term, weight]) => ({
     matcher: compileTokenMatcher(term),
     weight,
   }));
 
-  // 3. Precompute FTS5 BM25 scores if sqlite store is provided
+  // 2. Precompute FTS5 BM25 scores if sqlite store is provided
   const ftsScores = new Map<string, number>();
   if (opts.sqliteStore) {
     const hits = opts.sqliteStore.ftsBm25Search(qTrim, 50);
@@ -262,7 +247,6 @@ export function hybridSearch(
     exactScore: number;
     bm25Score: number;
     expansionScore: number;
-    vectorScore: number;
     recencyScore: number;
     verificationBonus: number;
     sWeight: number;
@@ -354,17 +338,8 @@ export function hybridSearch(
     const ftsRaw = ftsScores.get(m.id) ?? 0;
     const bm25Score = fieldScore + ftsRaw * 1.2;
 
-    // 6. Dense Vector Similarity (only when enabled)
-    let similarity = 0;
-    let vectorScore = 0;
-    if (useVector && queryEmbedding) {
-      const memEmbedding = opts.sqliteStore?.getEmbedding(m.id) ?? getOrGenerateEmbedding(`${m.title}\n${m.body}`).vector;
-      similarity = Math.max(0, cosineSimilarity(queryEmbedding, memEmbedding));
-      vectorScore = similarity * 6.0;
-    }
-
-    // Must have at least some lexical, expanded, or strong vector match to be considered
-    if (exactScore === 0 && bm25Score === 0 && expansionScore < 0.8 && (!useVector || similarity < 0.45)) {
+    // Must have at least some lexical or expanded match to be considered
+    if (exactScore === 0 && bm25Score === 0 && expansionScore < 0.8) {
       continue;
     }
 
@@ -395,7 +370,6 @@ export function hybridSearch(
       exactScore,
       bm25Score,
       expansionScore,
-      vectorScore,
       recencyScore,
       verificationBonus,
       sWeight,
@@ -406,57 +380,20 @@ export function hybridSearch(
 
   if (candidates.length === 0) return [];
 
-  // Precompute max values for Min-Max normalization and ranks for RRF
+  // Weighted Min-Max normalization preserves relative score magnitude on small corpora
   const maxExact = Math.max(1, ...candidates.map((c) => c.exactScore));
   const maxBm25 = Math.max(1, ...candidates.map((c) => c.bm25Score));
   const maxExpansion = Math.max(2.5, ...candidates.map((c) => c.expansionScore));
-  const maxVector = Math.max(1, ...candidates.map((c) => c.vectorScore));
-
-  const rankBy = (getter: (c: CandidateFeatures) => number): Map<string, number> => {
-    const sorted = [...candidates].sort((a, b) => getter(b) - getter(a));
-    const map = new Map<string, number>();
-    sorted.forEach((c, idx) => {
-      map.set(c.memory.id, getter(c) > 0 ? idx + 1 : candidates.length + 20);
-    });
-    return map;
-  };
-
-  const exactRanks = fusionMode === 'rrf' ? rankBy((c) => c.exactScore) : undefined;
-  const bm25Ranks = fusionMode === 'rrf' ? rankBy((c) => c.bm25Score) : undefined;
-  const expRanks = fusionMode === 'rrf' ? rankBy((c) => c.expansionScore) : undefined;
-  const vecRanks = fusionMode === 'rrf' ? rankBy((c) => c.vectorScore) : undefined;
 
   const rawHits: HybridSearchHit[] = [];
 
   for (const c of candidates) {
-    let baseScore = 0;
-
-    if (fusionMode === 'minmax') {
-      // Weighted Min-Max normalization preserves relative score magnitude on small corpora
-      const normExact = c.exactScore / maxExact;
-      const normBm25 = c.bm25Score / maxBm25;
-      const normExp = c.expansionScore / maxExpansion;
-      const normVec = c.vectorScore / maxVector;
-
-      const normalizedBlend = 14.0 * normExact + 22.0 * normBm25 + 6.0 * normExp + 4.0 * normVec;
-      const magnitudeTiebreak = 0.25 * c.exactScore + 0.35 * c.bm25Score + 0.2 * c.expansionScore;
-      baseScore = normalizedBlend + magnitudeTiebreak + c.recencyScore + c.verificationBonus;
-    } else if (fusionMode === 'rrf') {
-      const k = 20;
-      const rExact = exactRanks!.get(c.memory.id) ?? 50;
-      const rBm25 = bm25Ranks!.get(c.memory.id) ?? 50;
-      const rExp = expRanks!.get(c.memory.id) ?? 50;
-      const rVec = vecRanks!.get(c.memory.id) ?? 50;
-
-      const rrfScore =
-        300 * (1 / (k + rExact)) +
-        450 * (1 / (k + rBm25)) +
-        150 * (1 / (k + rExp)) +
-        100 * (1 / (k + rVec));
-      baseScore = rrfScore + c.recencyScore + c.verificationBonus;
-    } else {
-      baseScore = c.exactScore + c.bm25Score + c.expansionScore + c.vectorScore + c.recencyScore + c.verificationBonus;
-    }
+    const normalizedBlend =
+      14.0 * (c.exactScore / maxExact) +
+      22.0 * (c.bm25Score / maxBm25) +
+      6.0 * (c.expansionScore / maxExpansion);
+    const magnitudeTiebreak = 0.25 * c.exactScore + 0.35 * c.bm25Score + 0.2 * c.expansionScore;
+    const baseScore = normalizedBlend + magnitudeTiebreak + c.recencyScore + c.verificationBonus;
 
     const finalScore = Math.round(baseScore * c.sWeight * c.confidenceMultiplier * 100) / 100;
     if (opts.minScore && finalScore < opts.minScore) continue;
@@ -467,7 +404,6 @@ export function hybridSearch(
       scoreBreakdown: {
         exactMatch: c.exactScore,
         bm25: Math.round(c.bm25Score * 100) / 100,
-        vectorSimilarity: Math.round(c.vectorScore * 100) / 100,
         recency: c.recencyScore,
         confidenceMultiplier: c.confidenceMultiplier,
         expansion: Math.round(c.expansionScore * 100) / 100,

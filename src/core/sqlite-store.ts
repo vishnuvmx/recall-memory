@@ -120,15 +120,6 @@ export class SqliteMemoryStore {
         tokenize = 'porter unicode61'
       );
 
-      CREATE TABLE IF NOT EXISTS embeddings (
-        id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
-        model TEXT NOT NULL,
-        version INTEGER NOT NULL,
-        content_hash TEXT NOT NULL,
-        vector TEXT NOT NULL,
-        updated TEXT NOT NULL
-      );
-
       CREATE TABLE IF NOT EXISTS recall_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -233,7 +224,6 @@ export class SqliteMemoryStore {
     try {
       this.db.prepare('DELETE FROM memories WHERE id = ?;').run(id);
       this.db.prepare('DELETE FROM memories_fts WHERE id = ?;').run(id);
-      this.db.prepare('DELETE FROM embeddings WHERE id = ?;').run(id);
       this.db.exec('COMMIT;');
     } catch (err) {
       this.db.exec('ROLLBACK;');
@@ -249,17 +239,6 @@ export class SqliteMemoryStore {
   getAllMemories(): Memory[] {
     const rows = this.db.prepare('SELECT * FROM memories ORDER BY id ASC;').all() as unknown as DbMemoryRow[];
     return rows.map((r) => this.rowToMemory(r));
-  }
-
-  getEmbedding(id: string): number[] | undefined {
-    const stmt = this.db.prepare('SELECT vector FROM embeddings WHERE id = ?;');
-    const row = stmt.get(id) as { vector: string } | undefined;
-    if (!row) return undefined;
-    try {
-      return JSON.parse(row.vector);
-    } catch {
-      return undefined;
-    }
   }
 
   /**
@@ -387,7 +366,6 @@ export class SqliteMemoryStore {
           if (!incomingDocIds.has(id)) {
             this.db.prepare('DELETE FROM memories WHERE id = ?;').run(id);
             this.db.prepare('DELETE FROM memories_fts WHERE id = ?;').run(id);
-            this.db.prepare('DELETE FROM embeddings WHERE id = ?;').run(id);
           }
         }
         for (const doc of incomingDocs) {
@@ -410,7 +388,7 @@ export class SqliteMemoryStore {
   }
 
   /**
-   * Fast O(N) digest check: syncs SQLite FTS5 & embeddings from Markdown ONLY when records changed.
+   * Fast O(N) digest check: syncs SQLite FTS5 from Markdown ONLY when records changed.
    * Returns true if a sync was performed, false if already up to date.
    */
   ensureSynced(memories: Memory[], filesStatKey?: string): boolean {

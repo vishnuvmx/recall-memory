@@ -20,7 +20,7 @@ import {
 import { loadFingerprint, saveFingerprint, syncPassport, type PassportSyncResult } from './passport.js';
 import { requireInitialized, type Project } from './project.js';
 import { search, stem, tokenize, type SearchHit, type SearchOptions } from './retrieval.js';
-import { hybridSearch, type FusionMode, type HybridSearchHit } from './hybrid-retrieval.js';
+import { hybridSearch, type HybridSearchHit } from './hybrid-retrieval.js';
 import { detectConflicts } from './conflict.js';
 import { getSharedSqliteStore } from './sqlite-store.js';
 import { where, type WhereHit } from './where.js';
@@ -33,7 +33,6 @@ export interface ContextOptions extends SearchOptions {
   maxTokens?: number;
   maxChars?: number;
   includeSuperseded?: boolean;
-  fusionMode?: FusionMode;
 }
 
 function refreshDerivedStores(p: Project, changedMemories?: Memory[], preloaded?: LoadResult): void {
@@ -257,7 +256,6 @@ export function contextHybrid(start: string, query: string, opts: ContextOptions
     sqliteStore: store,
     maxTokens: opts.maxTokens,
     maxChars: opts.maxChars,
-    fusionMode: opts.fusionMode,
   });
 }
 
