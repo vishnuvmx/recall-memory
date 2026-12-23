@@ -277,6 +277,25 @@ export function syncWorkspace(start: string, opts: SyncWorkspaceOptions = {}): S
   const modifiedFiles = allDirty.slice(0, 20);
   const referencedFiles = userPrompt || assistantReply ? extractWorkspaceFileReferences(root, `${userPrompt}\n${assistantReply}`) : [];
 
+  const gitHead = isGitRepo ? (gitHeadSha(root) ?? undefined) : undefined;
+  const gitignoreStat = computeGitignoreStatKey(root);
+  const cachedCode = isGitRepo && gitHead && fpBefore.gitHead === gitHead && fpBefore.gitignoreStatKey === gitignoreStat && !opts.force
+    ? readCachedLandmarks(recallDir, 1, Number.POSITIVE_INFINITY, 16)
+    : null;
+  let exportedSurfaceChanged = false;
+  let codeFiles: FileLandmarks[];
+  const gitToSync = [...new Set([...allDirty, ...(fpBefore.lastModifiedFiles ?? [])])];
+  if (cachedCode && gitToSync.length === 0) {
+    codeFiles = cachedCode;
+  } else {
+    const inc = syncLandmarksIncremental(root, recallDir, {
+      ...(cachedCode ? { changedFiles: gitToSync } : {}),
+      minLines: 1, maxFiles: Number.POSITIVE_INFINITY, maxSymbols: 16,
+    });
+    codeFiles = inc.files;
+    exportedSurfaceChanged = inc.exportedSurfaceChanged;
+  }
+
   let chatCheckpointRecorded = false;
   let nextTurnHash = fpBefore.lastChatTurnHash;
   let nextConvId = fpBefore.lastConversationId;
@@ -306,25 +325,6 @@ export function syncWorkspace(start: string, opts: SyncWorkspaceOptions = {}): S
     searchable = loadSearchableMemories(recallDir, loaded);
     nextMemHash = computeMemoriesDigest(searchable);
     try { sqliteSynced = getSharedSqliteStore(recallDir).ensureSynced(searchable, memStatKey); } catch { /* node:sqlite unavailable */ }
-  }
-
-  const gitHead = isGitRepo ? (gitHeadSha(root) ?? undefined) : undefined;
-  const gitignoreStat = computeGitignoreStatKey(root);
-  const cachedCode = isGitRepo && gitHead && fpBefore.gitHead === gitHead && fpBefore.gitignoreStatKey === gitignoreStat && !opts.force
-    ? readCachedLandmarks(recallDir, 1, Number.POSITIVE_INFINITY, 16)
-    : null;
-  let exportedSurfaceChanged = false;
-  let codeFiles: FileLandmarks[];
-  const gitToSync = [...new Set([...allDirty, ...(fpBefore.lastModifiedFiles ?? [])])];
-  if (cachedCode && gitToSync.length === 0) {
-    codeFiles = cachedCode;
-  } else {
-    const inc = syncLandmarksIncremental(root, recallDir, {
-      ...(cachedCode ? { changedFiles: gitToSync } : {}),
-      minLines: 1, maxFiles: Number.POSITIVE_INFINITY, maxSymbols: 16,
-    });
-    codeFiles = inc.files;
-    exportedSurfaceChanged = inc.exportedSurfaceChanged;
   }
 
   const manifestStat = computeManifestStatKey(root);
