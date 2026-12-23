@@ -50,11 +50,6 @@
     "pretest": "npm run build",
     "test": "node --test tests/*.test.mjs",
     "sync": "node dist/cli/index.js sync",
-    "preeval": "npm run build",
-    "eval": "node scripts/eval.js",
-    "prebench": "npm run build",
-    "bench": "node scripts/benchmark.js",
-    "bench:handoff": "node scripts/benchmark-handoff.js",
     "prepare": "git config core.hooksPath .githooks || true",
     "prepublishOnly": "npm run typecheck && npm test"
   },
