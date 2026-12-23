@@ -229,8 +229,8 @@ function summarizeChatTurn(userPrompt: string, assistantReply: string, model?: s
     .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim())
     .find((l) => l.length >= 16 && !l.startsWith('```') && !l.startsWith('>')) ?? '';
   const pfx = model ? `[${model}] ` : '';
-  const su = u.length > 90 ? `${u.slice(0, 87)}...` : u;
-  const sa = a.length > 95 ? `${a.slice(0, 92)}...` : a;
+  const su = u.length > 180 ? `${u.slice(0, 177)}...` : u;
+  const sa = a.length > 220 ? `${a.slice(0, 217)}...` : a;
   if (su && sa) return `${pfx}Chat: "${su}" — ${sa}`;
   if (su) return `${pfx}Chat: "${su}"`;
   return sa ? `${pfx}Chat response: ${sa}` : '';
@@ -423,15 +423,16 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const maxTokens = opts.maxTokens ?? budget;
   const maxChars = Math.min(opts.maxChars ?? maxTokens * 4, maxTokens * 4);
   const query = opts.query ? stripPromptWrappers(opts.query).trim() : '';
+  const liveDirty = hasGitDir(p.root) ? (repoChanges(p.root) ?? []).filter((f) => !f.startsWith('.recall/')).slice(0, 12) : [];
   const passportPath = path.join(recallDir, 'PASSPORT.md');
   const currentStatePath = path.join(recallDir, 'CURRENT_STATE.md');
   const statTag = (f: string, label: string): string => {
     try { const st = fs.statSync(f); return `${st.size}:${Math.floor(st.mtimeMs)}`; } catch { return label; }
   };
-  const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}`;
+  const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}|${liveDirty.join(',')}`;
   const cachePath = path.join(recallDir, '.cache', 'injection-cache.json');
   const fp = loadFingerprint(recallDir);
-  const makeKey = (memHash: string): string => sha256(`v2\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
+  const makeKey = (memHash: string): string => sha256(`v3\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
   const fastKey = fp.memoriesHash ? makeKey(fp.memoriesHash) : undefined;
 
   const readCache = (field: 'fastKey' | 'key', val?: string): string | null => {
@@ -446,7 +447,9 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
 
   const safeActive: Memory[] = [];
   const unsafeTitles = new Set<string>();
+  let proposedCount = 0;
   for (const m of loadSearchableMemories(recallDir)) {
+    if (m.status === 'proposed') proposedCount++;
     if (m.status !== 'active' || m.deprecated || isMemoryExpired(m) || !isSafeLine(`${m.title}\n${m.body}`)) {
       unsafeTitles.add(m.title.trim().toLowerCase());
     } else safeActive.push(m);
@@ -474,20 +477,29 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     const unsynced = summarizeUnsyncedMemories(safeActive, cleanedPassport);
     if (unsynced.length) sections.push('', '## Active Project Rules & Memories', ...unsynced);
   }
+  const readCsSection = (rawCs: string, marker: string, prefix?: string, limit = 8): string[] => {
+    const idx = rawCs.indexOf(marker);
+    if (idx === -1) return [];
+    const out: string[] = [];
+    for (const line of rawCs.slice(idx + marker.length).split(/\r?\n/)) {
+      const t = line.trim();
+      if (t.startsWith('## ')) break;
+      if (!t || (prefix && !t.startsWith(prefix))) continue;
+      if (isSafeLine(t)) out.push(t);
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+  let recentCtxLines: string[] = [];
   if (fs.existsSync(currentStatePath)) {
     try {
       const rawCs = fs.readFileSync(currentStatePath, 'utf8');
-      const marker = '## Active Working Files & Symbol Map (Skip File Discovery)';
-      const idx = rawCs.indexOf(marker);
-      if (idx !== -1) {
-        const mapLines: string[] = [];
-        for (const line of rawCs.slice(idx + marker.length).split(/\r?\n/)) {
-          const t = line.trim();
-          if (t.startsWith('## ')) break;
-          if (t.startsWith('- `') && isSafeLine(t)) mapLines.push(t);
-        }
-        if (mapLines.length) sections.push('', marker, ...mapLines);
-      }
+      const mapLines = readCsSection(rawCs, '## Active Working Files & Symbol Map (Skip File Discovery)', '- `', 8);
+      if (mapLines.length) sections.push('', '## Active Working Files & Symbol Map (Skip File Discovery)', ...mapLines);
+      const prevProg = readCsSection(rawCs, '## Previous Progress', undefined, 1)
+        .filter((l) => l !== 'Ready for tasks. No previous work in progress.');
+      const priorTurns = readCsSection(rawCs, '## Recent Turns', '- ', 2);
+      recentCtxLines = [...prevProg.map((l) => `- ${l}`), ...priorTurns];
     } catch { /* ignore */ }
   }
 
@@ -505,6 +517,10 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     memoryRetrieved = fb.length;
     sections.push(['# Project Memory (Sanitized Active Rules)', ...fb.map((m) => `- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`)].join('\n'));
   }
+
+  if (recentCtxLines.length) sections.push('', '## Recent Session Context', ...recentCtxLines);
+  if (liveDirty.length) sections.push('', '## Uncommitted Changes (Live Workspace)', ...liveDirty.filter(isSafeLine).map((f) => `- \`${f}\``));
+  if (proposedCount > 0) sections.push('', `Pending review: ${proposedCount} proposed memory item(s) — run \`recall review\` to approve or archive.`);
 
   const seen = new Set<string>();
   let output = sections.join('\n').split(/\r?\n/).filter((line) => {
