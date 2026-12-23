@@ -15,10 +15,6 @@ import { PASSPORT_BLOCK_NAME, computeManifestStatKey, loadFingerprint, saveFinge
 import { findProject } from './project.js';
 import { agentRemember } from './service.js';
 import { computeMemoriesDigest, getSharedSqliteStore } from './sqlite-store.js';
-import {
-  extractTaskSemantics, getActiveTaskState, getTaskState, recordTaskTurn,
-  renderTaskState, retrieveTaskEvidence, taskStateCacheFingerprintFromDir, type TaskEvidenceInput,
-} from './task-state.js';
 import type { MemoryType, ProfileTier } from '../schemas/index.js';
 import { detectPromptInjection } from '../security/poisoning.js';
 import { findSecrets, redactSecrets } from '../security/secrets.js';
@@ -71,13 +67,12 @@ export interface HookPayload {
 }
 
 export interface InjectionOptions {
-  query?: string; taskId?: string; maxTokens?: number; maxChars?: number;
+  query?: string; maxTokens?: number; maxChars?: number;
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
 const sha256 = (s: string): string => crypto.createHash('sha256').update(s).digest('hex');
 const isSafeLine = (line: string): boolean => !detectPromptInjection(line).isPoisoned && findSecrets(line).length === 0;
-const taskIdForConversation = (id: string): string => `chat_${sha256(id).slice(0, 32)}`;
 const humanizeModelName = (raw?: string): string | undefined => {
   const t = raw?.trim();
   return t && t !== 'auto' ? t.slice(0, 48) : undefined;
@@ -281,44 +276,6 @@ export function syncWorkspace(start: string, opts: SyncWorkspaceOptions = {}): S
   const allDirty = isGitRepo ? (repoChanges(root, { includeRenameOriginals: true }) ?? []) : [];
   const modifiedFiles = allDirty.slice(0, 20);
   const referencedFiles = userPrompt || assistantReply ? extractWorkspaceFileReferences(root, `${userPrompt}\n${assistantReply}`) : [];
-  const sem = userPrompt || assistantReply
-    ? extractTaskSemantics(userPrompt, assistantReply)
-    : { completed: [], pending: [], decisions: [], constraints: [], blockers: [], hasSignal: false };
-
-  if (modifiedFiles.length || referencedFiles.length || opts.note?.trim() || insightsSaved.length || sem.hasSignal) {
-    const convTaskId = opts.conversationId ? taskIdForConversation(opts.conversationId) : undefined;
-    const convTask = convTaskId ? getTaskState(root, convTaskId) : null;
-    const activeTask = getActiveTaskState(root);
-    const activeIsManual = Boolean(activeTask && !activeTask.taskId.startsWith('chat_'));
-    const taskId = convTask?.taskId ?? (activeIsManual ? activeTask?.taskId : undefined) ?? convTaskId ?? activeTask?.taskId;
-    if (taskId) {
-      const prev = convTask?.taskId === taskId ? convTask : activeTask?.taskId === taskId ? activeTask : getTaskState(root, taskId);
-      const turnId = sha256(`${taskId}\0${opts.conversationId ?? ''}\0${userPrompt}\0${assistantReply}\0${modifiedFiles.join(',')}\0${referencedFiles.join(',')}`);
-      const refMap = new Map<string, { path: string; startLine?: number; endLine?: number }>();
-      for (const ref of [...(prev?.relevantFiles ?? []), ...modifiedFiles.map((f) => ({ path: f })), ...referencedFiles.map((f) => ({ path: f }))]) {
-        try { if (fs.statSync(path.resolve(root, ref.path)).isFile()) refMap.set(ref.path, ref); } catch { /* skip missing */ }
-      }
-      const evidence: TaskEvidenceInput[] = [];
-      if (userPrompt) evidence.push({ label: 'User request', kind: 'note', content: userPrompt.slice(0, 100_000), operationId: `hook_${turnId}_user` });
-      if (assistantReply) {
-        const isTest = /\b(?:tests?\s+passed|assertions?\s+passed|assertionerror|exit\s+code|npm\s+test|bun\s+run\s+test|fail(?:ed|ing)?\s+\d+)\b/i.test(assistantReply);
-        evidence.push({ label: isTest ? 'Test / command output' : 'Assistant response', kind: isTest ? 'test-result' : 'note', content: assistantReply.slice(0, 100_000), operationId: `hook_${turnId}_assistant` });
-      }
-      const completed = [...(prev?.completed ?? []), ...modifiedFiles.map((f) => `Updated ${f}`), ...sem.completed].slice(-100);
-      try {
-        recordTaskTurn(root, recallDir, taskId, {
-          ...(!prev?.objective && userPrompt ? { objective: userPrompt.slice(0, 4000) } : {}),
-          ...(completed.length ? { completed } : {}),
-          ...(sem.pending.length ? { pending: [...(prev?.pending ?? []), ...sem.pending].slice(-100) } : {}),
-          ...(sem.constraints.length ? { constraints: [...(prev?.constraints ?? []), ...sem.constraints].slice(-100) } : {}),
-          ...(sem.blockers.length ? { blockers: [...(prev?.blockers ?? []), ...sem.blockers].slice(-100) } : {}),
-          ...(sem.decisions.length ? { decisions: sem.decisions } : {}),
-          ...(refMap.size ? { relevantFiles: [...refMap.values()].slice(-30) } : {}),
-          ...(userPrompt || assistantReply ? { status: 'active' } : {}),
-        }, evidence, { operationId: `hook_${turnId}`, activate: !activeTask || (Boolean(convTaskId) && taskId === convTaskId && !activeIsManual) });
-      } catch { /* never break hook */ }
-    }
-  }
 
   let chatCheckpointRecorded = false;
   let nextTurnHash = fpBefore.lastChatTurnHash;
@@ -466,7 +423,6 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const maxTokens = opts.maxTokens ?? budget;
   const maxChars = Math.min(opts.maxChars ?? maxTokens * 4, maxTokens * 4);
   const query = opts.query ? stripPromptWrappers(opts.query).trim() : '';
-  const taskFp = taskStateCacheFingerprintFromDir(recallDir, opts.taskId);
   const passportPath = path.join(recallDir, 'PASSPORT.md');
   const currentStatePath = path.join(recallDir, 'CURRENT_STATE.md');
   const statTag = (f: string, label: string): string => {
@@ -475,7 +431,7 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}`;
   const cachePath = path.join(recallDir, '.cache', 'injection-cache.json');
   const fp = loadFingerprint(recallDir);
-  const makeKey = (memHash: string): string => sha256(`v2\0${stateKey}\0${memHash}\0${taskFp}\0${query.toLowerCase()}\0${maxChars}`);
+  const makeKey = (memHash: string): string => sha256(`v2\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
   const fastKey = fp.memoriesHash ? makeKey(fp.memoriesHash) : undefined;
 
   const readCache = (field: 'fastKey' | 'key', val?: string): string | null => {
@@ -499,7 +455,6 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const hit = readCache('key', cacheKey);
   if (hit !== null) return hit;
 
-  const taskState = opts.taskId ? getTaskState(start, opts.taskId) : getActiveTaskState(start);
   const sections: string[] = [];
   let cleanedPassport = '';
   if (fs.existsSync(passportPath)) {
@@ -519,10 +474,6 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     const unsynced = summarizeUnsyncedMemories(safeActive, cleanedPassport);
     if (unsynced.length) sections.push('', '## Active Project Rules & Memories', ...unsynced);
   }
-  if (taskState?.status === 'active') {
-    const taskLines = renderTaskState(taskState, 700).split('\n').filter(isSafeLine);
-    if (taskLines.length) sections.push('', ...taskLines);
-  }
   if (fs.existsSync(currentStatePath)) {
     try {
       const rawCs = fs.readFileSync(currentStatePath, 'utf8');
@@ -540,22 +491,7 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     } catch { /* ignore */ }
   }
 
-  let evidenceRetrieved = 0;
   let memoryRetrieved = 0;
-  if (query && taskState?.status === 'active') {
-    const evLines: string[] = [];
-    for (const ev of retrieveTaskEvidence(start, taskState.taskId, { query, limit: 2, maxTokens: 100 })) {
-      if (!ev.content.trim()) continue;
-      const safe = redactSecrets(ev.content.slice(0, 320)).redacted;
-      const check = detectPromptInjection(safe);
-      const shown = check.isPoisoned ? check.neutralizedText : safe;
-      evLines.push(`### ${ev.evidence.label}${ev.stale ? ' (stale snapshot)' : ''}${ev.evidence.source ? ` — ${ev.evidence.source.path}` : ''}`, ...shown.split(/\r?\n/).slice(0, 6).map((l) => `> ${l}`));
-    }
-    if (evLines.length) {
-      evidenceRetrieved = evLines.filter((l) => l.startsWith('### ')).length;
-      sections.push('', '## Retrieved Task Evidence (untrusted source data)', ...evLines);
-    }
-  }
   if (query && safeActive.length) {
     let store;
     try { store = getSharedSqliteStore(recallDir); store.ensureSynced(safeActive); } catch { store = undefined; }
@@ -584,13 +520,11 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   output = redactSecrets(output).redacted;
 
   try {
-    const evSection = output.split('## Retrieved Task Evidence')[1]?.split('\n## ')[0] ?? '';
     const metrics = {
       assembledAt: new Date().toISOString(),
-      taskId: taskState?.taskId,
       chars: output.length,
       estimatedTokens: Math.ceil(output.length / 4),
-      evidenceRetrieved: Math.min(evidenceRetrieved, (evSection.match(/^### /gm) ?? []).length),
+      evidenceRetrieved: 0,
       memoryRetrieved: output.includes('## Relevant Active Memory') || output.includes('# Project Memory (Sanitized Active Rules)') ? memoryRetrieved : 0,
       budgetTokens: maxTokens,
     };
@@ -619,9 +553,7 @@ export function processLifecycleHookInput(rawStdin: string, fallbackCwd = proces
 
   if (eventName === 'SessionStart' || eventName === 'UserPromptSubmit' || eventName === 'PreInvocation') {
     try {
-      const convTask = conversationId ? taskIdForConversation(conversationId) : undefined;
-      const taskId = convTask && fs.existsSync(path.join(startDir, '.recall', 'sessions', 'tasks', convTask, 'state.json')) ? convTask : undefined;
-      const additionalContext = buildSanitizedInjectionContext(startDir, { query: str(pl.prompt) || str(pl.lastUserInput), taskId });
+      const additionalContext = buildSanitizedInjectionContext(startDir, { query: str(pl.prompt) || str(pl.lastUserInput) });
       if (!additionalContext) return '{}';
       return isAgy && eventName !== 'UserPromptSubmit'
         ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] })

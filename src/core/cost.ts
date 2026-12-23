@@ -3,7 +3,6 @@ import path from 'node:path';
 import { HOOK_COMMAND, HOOK_NAME } from './agent.js';
 import { loadConfig } from './config.js';
 import { requireInitialized } from './project.js';
-import { getActiveTaskState, renderTaskState } from './task-state.js';
 import { extractManagedBlock } from '../utils/managed.js';
 
 /** Rough estimate (~4 chars/token for English/code). Labelled as an estimate everywhere it is shown. */
@@ -104,14 +103,6 @@ export function costReport(start: string): CostReport {
   addFile('CURRENT_STATE.md', 'legacy checkpoint and file map');
   addFile('PROJECT_MAP.md', 'for humans; agents use `recall where`');
   onDemand.push({ source: 'SessionStart context budget', tokens: injectionBudgetTokens, note: 'configured cap; set injectionBudgetTokens in .recall/config.json' });
-  const activeTask = getActiveTaskState(start);
-  if (activeTask) {
-    onDemand.push({
-      source: `active task handoff (${activeTask.taskId})`,
-      tokens: estimateTokens(renderTaskState(activeTask, 700)),
-      note: `version ${activeTask.version}; evidence retrieved only for a matching query`,
-    });
-  }
 
   let contextMetrics: ContextMetrics | undefined;
   const cachedInjection = read(path.join(p.recallDir, '.cache', 'injection-cache.json'));

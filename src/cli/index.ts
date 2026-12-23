@@ -10,13 +10,8 @@ import { rebuildIndex } from '../core/index-builder.js';
 import { loadSearchableMemories } from '../core/memory.js';
 import { formatHitsCompact } from '../core/retrieval.js';
 import { agentRemember, approve, approveAll, archive, archiveAll, checkpoint, context, contextHybrid, getProposals, log, map, passport, propose, prune, status, undo, whereIs } from '../core/service.js';
-import { seed } from '../core/seed.js';
 import { getSharedSqliteStore } from '../core/sqlite-store.js';
 import { requireInitialized } from '../core/project.js';
-import {
-  activateTaskState, getActiveTaskState, getTaskState, listTaskEvidence, listTaskStates,
-  recordTaskEvidence, renderTaskState, retrieveTaskEvidence, updateTaskState, type TaskEvidenceInput,
-} from '../core/task-state.js';
 import { formatWhere } from '../core/where.js';
 import { MEMORY_TYPES, PROFILE_TIERS, type MemoryType, type ProfileTier } from '../schemas/index.js';
 import { RecallError } from '../utils/fs.js';
@@ -145,121 +140,14 @@ program.command('context')
 program.command('where').description('Locate symbol or file line numbers').argument('<name>').option('-n, --limit <n>', 'max results', parseLimit, 15)
   .action((name: string, o: { limit: number }) => print(formatWhere(whereIs(cwd(), name, o.limit))));
 
-const taskCmd = program.command('task').description('Manage semantic task state for resumable agent work');
-
-taskCmd.command('update <taskId>').description('Create or update a structured task handoff')
-  .option('--objective <text>', 'current task objective')
-  .option('--completed <item>', 'completed action (repeatable)', collect, [] as string[])
-  .option('--pending <item>', 'pending action (repeatable)', collect, [] as string[])
-  .option('--clear-pending', 'clear pending actions')
-  .option('--constraint <text>', 'constraint (repeatable)', collect, [] as string[])
-  .option('--clear-constraints', 'clear constraints')
-  .option('--blocker <text>', 'blocker (repeatable)', collect, [] as string[])
-  .option('--clear-blockers', 'clear blockers')
-  .option('--file <path[:start-end]>', 'relevant file (repeatable)', collect, [] as string[])
-  .option('--status <status>', 'active|paused|completed')
-  .option('--no-activate', 'do not activate this task')
-  .action((taskId: string, o: { objective?: string; completed: string[]; pending: string[]; constraint: string[]; blocker: string[]; file: string[]; clearPending?: boolean; clearConstraints?: boolean; clearBlockers?: boolean; status?: string; activate?: boolean }) => {
-    const prev = getTaskState(cwd(), taskId);
-    if (o.status && !['active', 'paused', 'completed'].includes(o.status)) throw new RecallError('--status must be active, paused, or completed.');
-    const parseFile = (v: string) => {
-      const m = /^(.*?)(?::(\d+)(?:-(\d+))?)?$/.exec(v);
-      if (!m?.[1]) throw new RecallError(`Invalid file reference: ${v}`);
-      return { path: m[1], ...(m[2] ? { startLine: Number(m[2]) } : {}), ...(m[3] ? { endLine: Number(m[3]) } : {}) };
-    };
-    const state = updateTaskState(cwd(), taskId, {
-      ...(o.objective !== undefined ? { objective: o.objective } : {}),
-      ...(o.completed.length ? { completed: [...new Set([...(prev?.completed ?? []), ...o.completed])] } : {}),
-      ...(o.pending.length ? { pending: [...new Set(o.pending)] } : o.clearPending ? { pending: [] } : {}),
-      ...(o.constraint.length ? { constraints: [...new Set(o.constraint)] } : o.clearConstraints ? { constraints: [] } : {}),
-      ...(o.blocker.length ? { blockers: [...new Set(o.blocker)] } : o.clearBlockers ? { blockers: [] } : {}),
-      ...(o.file.length ? { relevantFiles: [...(prev?.relevantFiles ?? []), ...o.file.map(parseFile)] } : {}),
-      ...(o.status ? { status: o.status as 'active' | 'paused' | 'completed' } : {}),
-    }, { activate: o.activate });
-    print(`Task ${state.taskId} updated (v${state.version}, ${state.status}${o.activate ? ', active' : ''}).\n${renderTaskState(state)}`);
-  });
-
-taskCmd.command('show [taskId]').option('--json', 'output JSON').action((taskId: string | undefined, o: { json?: boolean }) => {
-  const s = taskId ? getTaskState(cwd(), taskId) : getActiveTaskState(cwd());
-  if (!s) return print(taskId ? `Task not found: ${taskId}` : 'No active task.');
-  print(o.json ? JSON.stringify(s, null, 2) : `${renderTaskState(s)}\n\nState v${s.version} · ${s.status} · updated ${s.updatedAt}`);
-});
-
-taskCmd.command('list').action(() => {
-  const active = getActiveTaskState(cwd());
-  const states = listTaskStates(cwd());
-  if (!states.length) return print('No saved task states.');
-  for (const s of states) print(`${s.taskId === active?.taskId ? '* ' : '  '}${s.taskId} [${s.status}, v${s.version}] ${s.objective}`);
-});
-
-taskCmd.command('activate <taskId>').action((id: string) => print(`Active task set to ${activateTaskState(cwd(), id).taskId}.`));
-
-taskCmd.command('decision <taskId> <decision>')
-  .requiredOption('--why <rationale>', 'rationale')
-  .option('--evidence <id>', 'supporting evidence ID (repeatable)', collect, [] as string[])
-  .action((taskId: string, decision: string, o: { why: string; evidence: string[] }) => {
-    const avail = new Set(listTaskEvidence(cwd(), taskId).map((e) => e.id));
-    for (const id of o.evidence) if (!avail.has(id)) throw new RecallError(`Evidence ${id} is not attached to task ${taskId}.`);
-    const cur = getTaskState(cwd(), taskId);
-    const s = updateTaskState(cwd(), taskId, { decisions: [...(cur?.decisions ?? []), { decision, rationale: o.why, evidenceIds: o.evidence }] });
-    print(`Decision recorded in task ${taskId} (v${s.version}).`);
-  });
-
-taskCmd.command('evidence <taskId> <label>')
-  .option('--kind <kind>', 'tool-output|test-result|note|file', 'note')
-  .option('--text <content>', 'captured text')
-  .option('--file <path>', 'project-relative source file')
-  .option('--lines <range>', 'line range e.g. 12-20')
-  .action((taskId: string, label: string, o: { kind: string; text?: string; file?: string; lines?: string }) => {
-    if (!['tool-output', 'test-result', 'note', 'file'].includes(o.kind)) throw new RecallError('--kind must be tool-output, test-result, note, or file.');
-    let source: TaskEvidenceInput['source'];
-    if (o.file) {
-      source = { path: o.file };
-      if (o.lines) {
-        const m = /^(\d+)(?:-(\d+))?$/.exec(o.lines);
-        if (!m) throw new RecallError('--lines must be a line number or range.');
-        source.startLine = Number(m[1]);
-        if (m[2]) source.endLine = Number(m[2]);
-      }
-    }
-    if (!o.text && !source) throw new RecallError('Provide --text or --file.');
-    const ev = recordTaskEvidence(cwd(), taskId, { label, kind: o.kind as TaskEvidenceInput['kind'], ...(o.text ? { content: o.text } : {}), ...(source ? { source } : {}) });
-    print(`Evidence recorded: ${ev.id} [${ev.kind}] ${ev.label}`);
-  });
-
-program.command('evidence <taskId> [query]')
-  .option('-n, --limit <n>', 'max items', parseLimit, 5)
-  .option('--tokens <n>', 'approx token budget', parseLimit, 800)
-  .action((taskId: string, query: string | undefined, o: { limit: number; tokens: number }) => {
-    const hits = retrieveTaskEvidence(cwd(), taskId, { query, limit: o.limit, maxTokens: o.tokens });
-    if (!hits.length) return print('No matching task evidence found.');
-    for (const h of hits) {
-      print(`## Untrusted evidence: ${h.evidence.label} (${h.evidence.id})${h.stale ? ' [STALE SNAPSHOT]' : ''}`);
-      if (h.evidence.source) print(`Source: ${h.evidence.source.path}${h.evidence.source.startLine ? `:${h.evidence.source.startLine}${h.evidence.source.endLine ? `-${h.evidence.source.endLine}` : ''}` : ''}`);
-      print(`${h.content}\n`);
-    }
-  });
-
 program.command('cost').option('--json', 'output JSON').action((o: { json?: boolean }) => {
   const r = costReport(cwd());
   if (o.json) return print(JSON.stringify(r, null, 2));
   const row = (l: { source: string; tokens: number; note?: string }) => print(`  ${l.source.padEnd(40)} ~${String(l.tokens).padStart(5)} tok${l.note ? `  (${l.note})` : ''}`);
   print('Always-on:'); r.alwaysOn.forEach(row); print(`  ${'TOTAL'.padEnd(40)} ~${String(r.alwaysOnTotal).padStart(5)} tok\n\nOn-demand:`); r.onDemand.forEach(row);
-  if (r.contextMetrics) print(`\nLast context: ~${r.contextMetrics.estimatedTokens}/${r.contextMetrics.budgetTokens} tok, ${r.contextMetrics.evidenceRetrieved} evidence, ${r.contextMetrics.memoryRetrieved} memory.`);
+  if (r.contextMetrics) print(`\nLast context: ~${r.contextMetrics.estimatedTokens}/${r.contextMetrics.budgetTokens} tok, ${r.contextMetrics.memoryRetrieved} memory.`);
   if (r.warnings.length) { print('\nWarnings:'); r.warnings.forEach((w) => print(`  ! ${w}`)); process.exitCode = 1; }
 });
-
-program.command('seed')
-  .option('--from <source>', 'git|docs|all', 'all')
-  .option('-n, --limit <n>', 'max items', parseLimit, 5)
-  .option('--dry-run', 'preview without saving')
-  .action((o: { from: string; limit: number; dryRun?: boolean }) => {
-    if (!['git', 'docs', 'all'].includes(o.from)) throw new RecallError('--from must be git, docs, or all.');
-    const res = seed(cwd(), { from: o.from as 'git' | 'docs' | 'all', limit: o.limit, dryRun: o.dryRun });
-    if (!res.proposed.length) return print(`No candidates found from ${o.from}.`);
-    print(`${res.dryRun ? '[Dry Run] ' : ''}Found ${res.proposed.length} candidate(s):`);
-    for (const p of res.proposed) print(`  - ${p.id ? `${p.id}: ` : ''}[${p.type}] ${p.title} (${p.source})`);
-  });
 
 program.command('review')
   .option('--approve-all', 'approve all proposed memories')

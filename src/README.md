@@ -21,10 +21,8 @@ src/
 │   ├── passport.ts         # Non-volatile PASSPORT.md blueprint
 │   ├── project.ts          # Project root discovery
 │   ├── retrieval.ts        # Keyword fallback search & stemming
-│   ├── seed.ts             # Optional git/docs memory seeding
 │   ├── service.ts          # High-level orchestration API
 │   ├── sqlite-store.ts     # Embedded node:sqlite WAL + FTS5 cache
-│   ├── task-state.ts       # Resumable task state & evidence snapshots
 │   └── where.ts            # Fast cached symbol/file locator
 ├── security/    # Prompt poisoning defense & secret scanning
 ├── schemas/     # Zod schemas for frontmatter and config
