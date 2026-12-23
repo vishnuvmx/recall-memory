@@ -1,7 +1,5 @@
 import type { Memory } from './memory.js';
 import type { MemoryType } from '../schemas/index.js';
-import type { SecurityContext } from '../security/isolation.js';
-import { canReadResource, getSecurityContext } from '../security/isolation.js';
 import { isMemoryExpired } from './conflict.js';
 import { cosineSimilarity, getOrGenerateEmbedding } from './embeddings.js';
 import { stem, stemCandidates, tokenize } from './retrieval.js';
@@ -19,7 +17,6 @@ export interface HybridSearchOptions {
   includeArchived?: boolean;
   includeSuperseded?: boolean;
   minScore?: number;
-  securityContext?: SecurityContext;
   sqliteStore?: SqliteMemoryStore;
   fusionMode?: FusionMode;
   /** Disable 64-dim MD5 feature-hash vector similarity channel. */
@@ -230,7 +227,6 @@ export function hybridSearch(
   const qTrim = query.trim();
   if (!qTrim) return [];
 
-  const callerContext = opts.securityContext || getSecurityContext();
   const tokens = tokenize(qTrim);
   const matchers = tokens.map(compileTokenMatcher);
   const identifiers = extractTechnicalIdentifiers(qTrim);
@@ -277,12 +273,7 @@ export function hybridSearch(
   const candidates: CandidateFeatures[] = [];
 
   for (const m of memories) {
-    // 1. Enforce strict data isolation
-    if (!canReadResource(callerContext, m)) {
-      continue;
-    }
-
-    // 2. Filter lifecycle and outdated facts
+    // 1. Filter lifecycle and outdated facts
     if (m.status === 'archived' && !opts.includeArchived) continue;
     if (m.status === 'proposed' && !opts.includeProposed) continue;
     if (m.status === 'superseded' && !opts.includeSuperseded) continue;

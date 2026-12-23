@@ -117,8 +117,6 @@ program
   .option('--confidence <num>', 'confidence score 0.0 to 1.0 (scores < 0.7 require review)', parseFloat)
   .option('--evidence <ref>', 'evidence reference (repeatable)', collect, [] as string[])
   .option('--expires <date>', 'expiration date YYYY-MM-DD')
-  .option('--tenant <id>', 'tenant ID for isolation')
-  .option('--workspace <id>', 'workspace ID for isolation')
   .action((text: string, o: {
     title?: string;
     type: MemoryType;
@@ -127,8 +125,6 @@ program
     evidence: string[];
     confidence?: number;
     expires?: string;
-    tenant?: string;
-    workspace?: string;
     active?: boolean;
     approved?: boolean;
     proposed?: boolean;
@@ -144,8 +140,6 @@ program
       evidence: o.evidence,
       confidence: o.confidence,
       expiresAt: o.expires,
-      tenantId: o.tenant,
-      workspaceId: o.workspace,
       status: forced,
     });
     const m = r.memory;
@@ -200,8 +194,6 @@ program
   .option('--include-proposed', 'include unapproved proposals')
   .option('--include-archived', 'include archived memories')
   .option('--no-hybrid', 'disable hybrid retrieval (use keyword search only)')
-  .option('--tenant <id>', 'tenant ID for isolation')
-  .option('--workspace <id>', 'workspace ID for isolation')
   .action((task: string, o: {
     limit: number;
     format: string;
@@ -211,15 +203,8 @@ program
     includeProposed?: boolean;
     includeArchived?: boolean;
     hybrid?: boolean;
-    tenant?: string;
-    workspace?: string;
   }) => {
     if (o.format !== 'text' && o.format !== 'json') throw new RecallError('--format must be text or json.');
-    const secContext = o.tenant || o.workspace ? {
-      tenantId: o.tenant || 'default',
-      workspaceId: o.workspace || 'default',
-      projectId: 'default',
-    } : undefined;
     const queryOpts = {
       limit: o.limit,
       type: o.type,
@@ -227,7 +212,6 @@ program
       includeProposed: !!o.includeProposed,
       includeArchived: !!o.includeArchived,
       hybrid: o.hybrid,
-      securityContext: secContext,
     };
 
     if (o.hybrid !== false && !o.verbose && o.format === 'text') {

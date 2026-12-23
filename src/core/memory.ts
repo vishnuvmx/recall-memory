@@ -12,7 +12,6 @@ import {
 import { RecallError, atomicWrite, resolveInside, toPosix, today } from '../utils/fs.js';
 import { assertNoSecrets } from '../security/secrets.js';
 import { assertNotPoisoned } from '../security/poisoning.js';
-import type { Visibility } from '../schemas/index.js';
 
 export interface Memory extends MemoryMeta {
   body: string;
@@ -261,10 +260,6 @@ export function loadSearchableMemories(recallDir: string, preloaded?: LoadResult
         evidence: [],
         version: 1,
         deprecated: false,
-        tenantId: 'default',
-        workspaceId: 'default',
-        projectId: 'default',
-        visibility: 'workspace',
         body: raw.trim(),
         file: relPath,
       });
@@ -312,11 +307,6 @@ export interface NewMemory {
   supersededBy?: string;
   deprecated?: boolean;
   deprecatedReason?: string;
-  tenantId?: string;
-  workspaceId?: string;
-  projectId?: string;
-  userId?: string;
-  visibility?: Visibility;
 }
 
 function serialize(meta: MemoryMeta, body: string): string {
@@ -337,11 +327,6 @@ function serialize(meta: MemoryMeta, body: string): string {
     version: meta.version ?? 1,
     ...(meta.supersededBy ? { supersededBy: meta.supersededBy } : {}),
     ...(meta.deprecated ? { deprecated: meta.deprecated, deprecatedReason: meta.deprecatedReason } : {}),
-    tenantId: meta.tenantId ?? 'default',
-    workspaceId: meta.workspaceId ?? 'default',
-    projectId: meta.projectId ?? 'default',
-    ...(meta.userId ? { userId: meta.userId } : {}),
-    visibility: meta.visibility ?? 'workspace',
   };
   return matter.stringify(`\n${body.trim()}\n`, ordered);
 }
@@ -434,11 +419,6 @@ export function createMemory(recallDir: string, input: NewMemory, preloaded?: Me
       supersededBy: input.supersededBy,
       deprecated: input.deprecated ?? false,
       deprecatedReason: input.deprecatedReason,
-      tenantId: input.tenantId ?? 'default',
-      workspaceId: input.workspaceId ?? 'default',
-      projectId: input.projectId ?? 'default',
-      userId: input.userId,
-      visibility: input.visibility ?? 'workspace',
     });
     const name = `${id}-${slugify(title)}.md`;
     const abs = resolveInside(recallDir, dir, name);
