@@ -209,24 +209,37 @@ export function buildPassportMarkdown(identity: ProjectIdentity, files: FileLand
     lines.push('## 2. Verified Commands', ...identity.scripts.map((s) => `- \`${s.name}\` → \`${s.cmd}\``), '');
   }
 
+  const kindRank = (kind: string): number => ({ class: 0, function: 1, method: 2, const: 3, interface: 4, type: 5 }[kind] ?? 6);
   const isPrimary = (p: string): number => (/^(?:src|lib|app|pkg|packages|cmd|internal)\//.test(p) ? 0 : 1);
   const moduleLines = [...files]
+    .filter((f) => !f.relativePath.endsWith('.d.ts'))
     .sort((a, b) => isPrimary(a.relativePath) - isPrimary(b.relativePath) || a.relativePath.localeCompare(b.relativePath))
     .map((f) => {
-      const exp = f.landmarks.filter((lm) => lm.exported && lm.kind !== 'section').map((lm) => lm.name);
-      const syms = [...new Set(exp.length ? exp : isPrimary(f.relativePath) === 0 ? f.landmarks.filter((lm) => lm.kind !== 'section').map((lm) => lm.name) : [])].slice(0, 5);
+      const nonSec = f.landmarks.filter((lm) => lm.kind !== 'section');
+      const exp = nonSec.filter((lm) => lm.exported);
+      const candidates = exp.length ? exp : isPrimary(f.relativePath) === 0 ? nonSec : [];
+      const ordered = [...candidates].sort((a, b) => kindRank(a.kind) - kindRank(b.kind) || a.line - b.line);
+      const syms = [...new Set(ordered.map((lm) => lm.name))].slice(0, 5);
       return syms.length ? `- \`${f.relativePath}\`: \`${syms.join('`, `')}\`` : `- \`${f.relativePath}\``;
     });
 
   const inv: string[] = [];
+  const seenInv = new Set<string>();
+  const pushInv = (line: string): void => {
+    const key = line.replace(/^-\s+/, '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const prefix = key.slice(0, 64);
+    if (!key || seenInv.has(prefix)) return;
+    seenInv.add(prefix);
+    inv.push(line);
+  };
   const docMem = memories.find((m) => m.id === 'doc_memory');
-  if (docMem) inv.push(...extractBullets(docMem.body, 6).map((b) => `- ${b}`));
+  if (docMem) extractBullets(docMem.body, 6).forEach((b) => pushInv(`- ${b}`));
   for (const r of memories.filter((m) => m.id.startsWith('doc_rules_'))) {
     if (r.id === 'doc_rules_workflows' && identity.scripts.length) continue;
-    inv.push(...extractBullets(r.body, 3).map((b) => `- ${b}`));
+    extractBullets(r.body, 3).forEach((b) => pushInv(`- ${b}`));
   }
   for (const m of memories.filter((m) => !m.id.startsWith('doc_') && m.status === 'active' && !m.deprecated).sort((a, b) => a.id.localeCompare(b.id)).slice(0, 15)) {
-    inv.push(`- ${summarizeMemoryOneLine(m)} _(${m.id})_`);
+    pushInv(`- ${summarizeMemoryOneLine(m)} _(${m.id})_`);
   }
   if (inv.length) lines.push('## 3. Non-Volatile Rules, Decisions & Invariants', ...inv, '');
 

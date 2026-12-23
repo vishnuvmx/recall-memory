@@ -541,10 +541,11 @@ test('Native Antigravity Session Integration: SessionStart/Stop hooks, protocol 
       /## Active Working Files & Symbol Map \(Skip File Discovery\)/,
       'Expected active file symbol map from previous turn to be delivered in fresh session',
     );
-    assert.match(
+    assert.match(freshSessionMsg, /Strict idempotency key header on mutations/);
+    assert.doesNotMatch(
       freshSessionMsg,
       /## Relevant Active Memory/,
-      'Expected relevant memories matching lastUserInput on SessionStart',
+      'Expected rules already visible in PASSPORT.md/Active Project Rules not to be duplicated under Relevant Active Memory',
     );
 
     // TEST 5: Hook execution as a real shell subprocess from `.agents/` working directory
@@ -939,6 +940,66 @@ test('SessionStart budget allocator preserves handoff, dirty files, and memory h
     assert.match(out, /src\/router\.ts/);
     assert.match(out, /Pending review: 1 proposed memory item\(s\)/);
     assert.doesNotMatch(out, /DO_NOT_LEAK_DRAFT/);
+  });
+});
+
+test('E2E bug regressions: long activeFileMap line survives trim, PASSPORT ranks classes/functions and skips .d.ts, and hook.mjs inherits caller cwd', () => {
+  makeTempProject((dir) => {
+    fs.mkdirSync(path.join(dir, 'src', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'src', 'types'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'types', 'ambient.d.ts'), 'export interface AmbientThing { id: string; }\n', 'utf8');
+    fs.writeFileSync(
+      path.join(dir, 'src', 'core', 'service.ts'),
+      [
+        'export interface ServiceConfig { name: string; }',
+        'export type ServiceMode = "fast" | "safe";',
+        'export const DEFAULT_MODE = "fast";',
+        'export const EXTRA_A = 1;',
+        'export const EXTRA_B = 2;',
+        'export function startService() { return true; }',
+        'export function stopService() { return true; }',
+        'export function resetServiceState() { return true; }',
+        'export function inspectServiceHealth() { return true; }',
+        'export function flushServiceBuffers() { return true; }',
+        'export function reloadServiceConfig() { return true; }',
+        'export function drainServiceQueue() { return true; }',
+        'export class ServiceRunner { run() { return 1; } }',
+      ].join('\n'),
+      'utf8',
+    );
+    initProject(dir);
+
+    // 1. PASSPORT.md skips .d.ts and prioritizes class + functions ahead of interface/type/consts
+    const passText = fs.readFileSync(path.join(dir, '.recall', 'PASSPORT.md'), 'utf8');
+    assert.doesNotMatch(passText, /ambient\.d\.ts/);
+    assert.match(passText, /src\/core\/service\.ts.*ServiceRunner/);
+    assert.match(passText, /src\/core\/service\.ts.*startService/);
+    assert.doesNotMatch(passText, /src\/core\/service\.ts.*ServiceConfig/);
+
+    // 2. Long (>340 char) single-line activeFileMap entry keeps file path + leading symbols instead of emitting an empty heading
+    recordCheckpoint(dir, path.join(dir, '.recall'), 'Updated service exports', { referencedFiles: ['src/core/service.ts'] });
+    const ruleText = 'Always keep service shutdown deterministic across process signals and workers.';
+    fs.writeFileSync(path.join(dir, '.recall', 'MEMORY.md'), `# Project Memory\n\n- ${ruleText}\n`, 'utf8');
+    passport(dir, { force: true });
+
+    const out = buildSanitizedInjectionContext(dir, { query: 'deterministic service shutdown' });
+    assert.match(out, /## Active Working Files & Symbol Map \(Skip File Discovery\)\n- `src\/core\/service\.ts` \(\d+ lines\):/);
+    assert.doesNotMatch(out, /## Active Working Files & Symbol Map \(Skip File Discovery\)\n\n/);
+    // Rule already visible in PASSPORT.md should not be duplicated verbatim in Relevant Active Memory
+    assert.doesNotMatch(out, /## Relevant Active Memory[\s\S]*Always keep service shutdown deterministic/);
+
+    // 3. scripts/hook.mjs without workspacePaths/cwd must use caller cwd, NEVER pluginRoot
+    const hookScript = path.resolve(process.cwd(), 'scripts', 'hook.mjs');
+    const hookRes = spawnSync(process.execPath, [hookScript], {
+      cwd: dir,
+      input: JSON.stringify({ conversationId: 'cwd-check', hookEventName: 'SessionStart' }),
+      encoding: 'utf8',
+      timeout: 12_000,
+    });
+    assert.equal(hookRes.status, 0);
+    const sysMsg = JSON.parse(hookRes.stdout.trim())?.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    assert.match(sysMsg, /src\/core\/service\.ts/);
+    assert.doesNotMatch(sysMsg, /mem_001/);
   });
 });
 

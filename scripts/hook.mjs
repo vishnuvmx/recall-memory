@@ -9,7 +9,6 @@ const localCli = path.join(pluginRoot, 'dist', 'cli', 'index.js');
 
 const run = (cmd, args) =>
   spawnSync(cmd, args, {
-    cwd: pluginRoot,
     stdio: ['inherit', 'pipe', 'ignore'],
     encoding: 'utf8',
     timeout: 12_000,

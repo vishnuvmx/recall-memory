@@ -432,7 +432,7 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}|${liveDirty.join(',')}`;
   const cachePath = path.join(recallDir, '.cache', 'injection-cache.json');
   const fp = loadFingerprint(recallDir);
-  const makeKey = (memHash: string): string => sha256(`v4\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
+  const makeKey = (memHash: string): string => sha256(`v5\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
   const fastKey = fp.memoriesHash ? makeKey(fp.memoriesHash) : undefined;
 
   const readCache = (field: 'fastKey' | 'key', val?: string): string | null => {
@@ -462,10 +462,30 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     const clean = text.trim();
     if (!clean || limit <= 0) return '';
     if (clean.length <= limit) return clean;
-    if (limit < 48) return clean.slice(0, limit).trimEnd();
+    const isHeadingLine = (line: string): boolean => /^#{1,6}\s/.test(line.trim());
+    const firstNl = clean.indexOf('\n');
+    const firstLine = firstNl === -1 ? clean : clean.slice(0, firstNl);
+    if (limit < 48) {
+      if (isHeadingLine(firstLine)) return '';
+      return clean.slice(0, limit).trimEnd();
+    }
     const cut = clean.slice(0, limit - 16);
     const nl = cut.lastIndexOf('\n');
-    return `${cut.slice(0, nl > 0 ? nl : cut.length).trimEnd()}\n...[truncated]`;
+    if (isHeadingLine(firstLine) && (nl === -1 || nl <= firstNl)) {
+      const bodyStart = firstNl === -1 ? clean.length : firstNl + 1;
+      const body = clean.slice(bodyStart).trim();
+      const bodyBudget = limit - firstLine.length - 5;
+      if (!body || bodyBudget < 20) return '';
+      const slice = body.slice(0, bodyBudget);
+      const comma = slice.lastIndexOf(', ');
+      const space = slice.lastIndexOf(' ');
+      const end = comma > 20 ? comma : space > 20 ? space : slice.length;
+      return `${firstLine}\n${slice.slice(0, end).trimEnd()}...`;
+    }
+    const trimmed = cut.slice(0, nl > 0 ? nl : cut.length).trimEnd();
+    const lines = trimmed.split('\n').filter((l) => l.trim());
+    if (lines.length === 1 && isHeadingLine(lines[0]!)) return '';
+    return `${trimmed}\n...[truncated]`;
   };
 
   let cleanedPassport = '';
@@ -513,22 +533,6 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     } catch { /* ignore */ }
   }
 
-  let memoryBlock = '';
-  let memoryRetrieved = 0;
-  if (query && safeActive.length) {
-    let store;
-    try { store = getSharedSqliteStore(recallDir); store.ensureSynced(safeActive); } catch { store = undefined; }
-    const hits = hybridSearch(safeActive, query, { limit: 4, includeProposed: false, includeArchived: false, includeSuperseded: false, sqliteStore: store });
-    if (hits.length) {
-      memoryRetrieved = hits.length;
-      memoryBlock = `## Relevant Active Memory\n${formatHybridHitsCompact(hits, 420, 105)}`;
-    }
-  } else if (!passportLines.length && !mapLines.length && safeActive.length) {
-    const fb = safeActive.slice(0, 8);
-    memoryRetrieved = fb.length;
-    memoryBlock = ['# Project Memory (Sanitized Active Rules)', ...fb.map((m) => `- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`)].join('\n');
-  }
-
   // Reserve bounded slots for dynamic handoff sections first so a full 4,200-char PASSPORT.md
   // never starves live edits, recent turns, symbol map, memory hits, or pending proposal count.
   const activeMapRaw = mapLines.length ? ['## Active Working Files & Symbol Map (Skip File Discovery)', ...mapLines].join('\n') : '';
@@ -540,19 +544,60 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const dirtyBlock = trimBlock(dirtyRaw, Math.min(220, Math.floor(maxChars * 0.12)));
   const recentBlock = trimBlock(recentRaw, Math.min(340, Math.floor(maxChars * 0.18)));
   const activeMapBlock = trimBlock(activeMapRaw, Math.min(340, Math.floor(maxChars * 0.18)));
-  const memBlock = trimBlock(memoryBlock, Math.min(440, Math.floor(maxChars * 0.22)));
-
-  const tailBlocks = [activeMapBlock, memBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean);
-  const tailLen = tailBlocks.reduce((sum, b) => sum + b.length + 2, 0);
-  const passportBudget = Math.max(0, maxChars - tailLen);
+  const memCap = Math.min(440, Math.floor(maxChars * 0.22));
   const passportRaw = passportLines.join('\n').trim();
-  const passportBlock = passportRaw ? trimBlock(passportRaw, passportBudget) : '';
+  const nonMemTailLen = [activeMapBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean).reduce((sum, b) => sum + b.length + 2, 0);
+  const visiblePassportLower = passportRaw.slice(0, Math.max(0, maxChars - nonMemTailLen - memCap)).replace(/\s+/g, ' ').toLowerCase();
+
+  let rawHits: ReturnType<typeof hybridSearch> = [];
+  let memoryBlock = '';
+  let memoryRetrieved = 0;
+  if (query && safeActive.length) {
+    let store;
+    try { store = getSharedSqliteStore(recallDir); store.ensureSynced(safeActive); } catch { store = undefined; }
+    rawHits = hybridSearch(safeActive, query, { limit: 6, includeProposed: false, includeArchived: false, includeSuperseded: false, sqliteStore: store });
+    const uniqueHits = rawHits.filter((h) => {
+      const normExcerpt = h.excerpt.replace(/^(?:[-*]|\d+\.)\s+/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return normExcerpt.length < 24 || !visiblePassportLower.includes(normExcerpt.slice(0, 48));
+    }).slice(0, 4);
+    if (uniqueHits.length) {
+      memoryRetrieved = uniqueHits.length;
+      memoryBlock = `## Relevant Active Memory\n${formatHybridHitsCompact(uniqueHits, 420, 105)}`;
+    }
+  } else if (!passportLines.length && !mapLines.length && safeActive.length) {
+    const fb = safeActive.slice(0, 8);
+    memoryRetrieved = fb.length;
+    memoryBlock = ['# Project Memory (Sanitized Active Rules)', ...fb.map((m) => `- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`)].join('\n');
+  }
+
+  let memBlock = trimBlock(memoryBlock, memCap);
+  let tailBlocks = [activeMapBlock, memBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean);
+  let tailLen = tailBlocks.reduce((sum, b) => sum + b.length + 2, 0);
+  let passportBlock = passportRaw ? trimBlock(passportRaw, Math.max(0, maxChars - tailLen)) : '';
+
+  if (rawHits.length && passportBlock) {
+    const finalPassportLower = passportBlock.replace(/\s+/g, ' ').toLowerCase();
+    const filteredHits = rawHits.filter((h) => {
+      const normExcerpt = h.excerpt.replace(/^(?:[-*]|\d+\.)\s+/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return normExcerpt.length < 24 || !finalPassportLower.includes(normExcerpt.slice(0, 48));
+    }).slice(0, 4);
+    const nextMemRaw = filteredHits.length ? `## Relevant Active Memory\n${formatHybridHitsCompact(filteredHits, 420, 105)}` : '';
+    const nextMemBlock = trimBlock(nextMemRaw, memCap);
+    if (nextMemBlock !== memBlock) {
+      memBlock = nextMemBlock;
+      memoryRetrieved = filteredHits.length;
+      tailBlocks = [activeMapBlock, memBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean);
+      tailLen = tailBlocks.reduce((sum, b) => sum + b.length + 2, 0);
+      passportBlock = passportRaw ? trimBlock(passportRaw, Math.max(0, maxChars - tailLen)) : '';
+    }
+  }
 
   const ordered = [passportBlock, ...tailBlocks].filter(Boolean).join('\n\n');
   const seen = new Set<string>();
   let output = ordered.split(/\r?\n/).filter((line) => {
     const k = line.trim().replace(/\s+/g, ' ').toLowerCase();
-    return !k || (!seen.has(k) && (seen.add(k), true));
+    if (!k || k === '...[truncated]') return true;
+    return !seen.has(k) && (seen.add(k), true);
   }).join('\n').trim();
   if (output.length > maxChars) {
     const cut = output.slice(0, maxChars - 16);
