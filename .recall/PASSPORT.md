@@ -28,6 +28,7 @@
 - Defensive path resolution via `resolveInside`.
 - **[decision] Local-first Git architecture**: Recall operates 100% locally with zero external network or telemetry calls. All persistent memory is stored as human-reviewable Markdown ... _(mem_001)_
 - **[decision] Non-volatile Passport and multi-model chat sync**: PASSPORT.md stores hash-fingerprinted non-volatile identity, commands, module exports, and active rules (without line numbers or timestam... _(mem_002)_
+- **[decision] Minimal core, Antigravity plugin, and SessionStart budget handoff (v0.7.0)**: PR #1 cut ~54% of the codebase to a minimal local core by intentionally removing dead/unused subsystems (task-state, MD5 embeddings, seed... _(mem_003)_
 
 ## 4. Core Modules & Exported Surface
 - `src/cli/index.ts`: `cwd`, `print`, `collect`, `parseType`, `parseLimit`
@@ -45,7 +46,5 @@
 - `src/core/landmarks.ts`: `extractLandmarks`, `computeGitignoreStatKey`, `isCacheStatFresh`, `landmarksCachePath`, `loadLandmarksCache`
 - `src/core/mapper.ts`: `createGitignoreFilter`, `scanProject`, `buildProjectMapMarkdown`, `renderProjectMap`, `generateProjectMap`
 - `src/core/memory.ts`: `slugify`, `loadAll`, `computeRecallFilesStatKey`, `detectStaleFileRefs`, `loadSearchableMemories`
-- `src/core/passport.ts`: `computeManifestStatKey`, `loadFingerprint`, `saveFingerprint`, `extractProjectIdentity`, `buildPassportMarkdown`
-- `src/core/project.ts`: `findProject`, `requireInitialized`, `RECALL_DIR`, `Project`
-- _... (10 more — query `recall where <name>`)_
+- _... (12 more — query `recall where <name>`)_
 <!-- recall:passport:end -->

@@ -1,3 +1,3 @@
 # Design system
 
-Recall is a CLI and MCP headless service. No GUI tokens.
+Recall is a headless CLI and local Antigravity plugin (no MCP server, no GUI tokens).
