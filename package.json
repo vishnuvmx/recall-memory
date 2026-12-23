@@ -34,6 +34,12 @@
   ],
   "files": [
     "dist",
+    ".antigravity-plugin",
+    "assets",
+    "hooks.json",
+    "rules",
+    "skills",
+    "scripts",
     "README.md",
     "LICENSE",
     "CHANGELOG.md"

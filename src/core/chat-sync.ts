@@ -229,8 +229,8 @@ function summarizeChatTurn(userPrompt: string, assistantReply: string, model?: s
     .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim())
     .find((l) => l.length >= 16 && !l.startsWith('```') && !l.startsWith('>')) ?? '';
   const pfx = model ? `[${model}] ` : '';
-  const su = u.length > 90 ? `${u.slice(0, 87)}...` : u;
-  const sa = a.length > 95 ? `${a.slice(0, 92)}...` : a;
+  const su = u.length > 180 ? `${u.slice(0, 177)}...` : u;
+  const sa = a.length > 220 ? `${a.slice(0, 217)}...` : a;
   if (su && sa) return `${pfx}Chat: "${su}" — ${sa}`;
   if (su) return `${pfx}Chat: "${su}"`;
   return sa ? `${pfx}Chat response: ${sa}` : '';
@@ -423,15 +423,16 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const maxTokens = opts.maxTokens ?? budget;
   const maxChars = Math.min(opts.maxChars ?? maxTokens * 4, maxTokens * 4);
   const query = opts.query ? stripPromptWrappers(opts.query).trim() : '';
+  const liveDirty = hasGitDir(p.root) ? (repoChanges(p.root) ?? []).filter((f) => !f.startsWith('.recall/')).slice(0, 12) : [];
   const passportPath = path.join(recallDir, 'PASSPORT.md');
   const currentStatePath = path.join(recallDir, 'CURRENT_STATE.md');
   const statTag = (f: string, label: string): string => {
     try { const st = fs.statSync(f); return `${st.size}:${Math.floor(st.mtimeMs)}`; } catch { return label; }
   };
-  const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}`;
+  const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}|${liveDirty.join(',')}`;
   const cachePath = path.join(recallDir, '.cache', 'injection-cache.json');
   const fp = loadFingerprint(recallDir);
-  const makeKey = (memHash: string): string => sha256(`v2\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
+  const makeKey = (memHash: string): string => sha256(`v4\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
   const fastKey = fp.memoriesHash ? makeKey(fp.memoriesHash) : undefined;
 
   const readCache = (field: 'fastKey' | 'key', val?: string): string | null => {
@@ -446,7 +447,9 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
 
   const safeActive: Memory[] = [];
   const unsafeTitles = new Set<string>();
+  let proposedCount = 0;
   for (const m of loadSearchableMemories(recallDir)) {
+    if (m.status === 'proposed') proposedCount++;
     if (m.status !== 'active' || m.deprecated || isMemoryExpired(m) || !isSafeLine(`${m.title}\n${m.body}`)) {
       unsafeTitles.add(m.title.trim().toLowerCase());
     } else safeActive.push(m);
@@ -455,8 +458,18 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const hit = readCache('key', cacheKey);
   if (hit !== null) return hit;
 
-  const sections: string[] = [];
+  const trimBlock = (text: string, limit: number): string => {
+    const clean = text.trim();
+    if (!clean || limit <= 0) return '';
+    if (clean.length <= limit) return clean;
+    if (limit < 48) return clean.slice(0, limit).trimEnd();
+    const cut = clean.slice(0, limit - 16);
+    const nl = cut.lastIndexOf('\n');
+    return `${cut.slice(0, nl > 0 ? nl : cut.length).trimEnd()}\n...[truncated]`;
+  };
+
   let cleanedPassport = '';
+  let passportLines: string[] = [];
   if (fs.existsSync(passportPath)) {
     try {
       const raw = fs.readFileSync(passportPath, 'utf8');
@@ -467,30 +480,40 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
         const lower = line.toLowerCase();
         return ![...unsafeTitles].some((t) => t.length >= 6 && lower.includes(t));
       }).join('\n').trim();
-      if (cleanedPassport) sections.push(cleanedPassport);
+      if (cleanedPassport) passportLines = [cleanedPassport];
     } catch { /* ignore */ }
   }
-  if (cleanedPassport && safeActive.length) {
-    const unsynced = summarizeUnsyncedMemories(safeActive, cleanedPassport);
-    if (unsynced.length) sections.push('', '## Active Project Rules & Memories', ...unsynced);
-  }
+  const unsyncedLines = cleanedPassport && safeActive.length ? summarizeUnsyncedMemories(safeActive, cleanedPassport) : [];
+  if (unsyncedLines.length) passportLines.push('', '## Active Project Rules & Memories', ...unsyncedLines);
+
+  const readCsSection = (rawCs: string, marker: string, prefix?: string, limit = 8): string[] => {
+    const idx = rawCs.indexOf(marker);
+    if (idx === -1) return [];
+    const out: string[] = [];
+    for (const line of rawCs.slice(idx + marker.length).split(/\r?\n/)) {
+      const t = line.trim();
+      if (t.startsWith('## ')) break;
+      if (!t || (prefix && !t.startsWith(prefix))) continue;
+      if (isSafeLine(t)) out.push(t);
+      if (out.length >= limit) break;
+    }
+    return out;
+  };
+
+  let mapLines: string[] = [];
+  let recentCtxLines: string[] = [];
   if (fs.existsSync(currentStatePath)) {
     try {
       const rawCs = fs.readFileSync(currentStatePath, 'utf8');
-      const marker = '## Active Working Files & Symbol Map (Skip File Discovery)';
-      const idx = rawCs.indexOf(marker);
-      if (idx !== -1) {
-        const mapLines: string[] = [];
-        for (const line of rawCs.slice(idx + marker.length).split(/\r?\n/)) {
-          const t = line.trim();
-          if (t.startsWith('## ')) break;
-          if (t.startsWith('- `') && isSafeLine(t)) mapLines.push(t);
-        }
-        if (mapLines.length) sections.push('', marker, ...mapLines);
-      }
+      mapLines = readCsSection(rawCs, '## Active Working Files & Symbol Map (Skip File Discovery)', '- `', 8);
+      const prevProg = readCsSection(rawCs, '## Previous Progress', undefined, 1)
+        .filter((l) => l !== 'Ready for tasks. No previous work in progress.');
+      const priorTurns = readCsSection(rawCs, '## Recent Turns', '- ', 2);
+      recentCtxLines = [...prevProg.map((l) => `- ${l}`), ...priorTurns];
     } catch { /* ignore */ }
   }
 
+  let memoryBlock = '';
   let memoryRetrieved = 0;
   if (query && safeActive.length) {
     let store;
@@ -498,22 +521,43 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     const hits = hybridSearch(safeActive, query, { limit: 4, includeProposed: false, includeArchived: false, includeSuperseded: false, sqliteStore: store });
     if (hits.length) {
       memoryRetrieved = hits.length;
-      sections.push('', '## Relevant Active Memory', formatHybridHitsCompact(hits, 600, 150));
+      memoryBlock = `## Relevant Active Memory\n${formatHybridHitsCompact(hits, 420, 105)}`;
     }
-  } else if (!sections.length && safeActive.length) {
+  } else if (!passportLines.length && !mapLines.length && safeActive.length) {
     const fb = safeActive.slice(0, 8);
     memoryRetrieved = fb.length;
-    sections.push(['# Project Memory (Sanitized Active Rules)', ...fb.map((m) => `- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`)].join('\n'));
+    memoryBlock = ['# Project Memory (Sanitized Active Rules)', ...fb.map((m) => `- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`)].join('\n');
   }
 
+  // Reserve bounded slots for dynamic handoff sections first so a full 4,200-char PASSPORT.md
+  // never starves live edits, recent turns, symbol map, memory hits, or pending proposal count.
+  const activeMapRaw = mapLines.length ? ['## Active Working Files & Symbol Map (Skip File Discovery)', ...mapLines].join('\n') : '';
+  const recentRaw = recentCtxLines.length ? ['## Recent Session Context', ...recentCtxLines].join('\n') : '';
+  const dirtyRaw = liveDirty.length ? ['## Uncommitted Changes (Live Workspace)', ...liveDirty.filter(isSafeLine).map((f) => `- \`${f}\``)].join('\n') : '';
+  const pendingRaw = proposedCount > 0 ? `Pending review: ${proposedCount} proposed memory item(s) — run \`recall review\` to approve or archive.` : '';
+
+  const pendingBlock = trimBlock(pendingRaw, Math.min(110, Math.floor(maxChars * 0.12)));
+  const dirtyBlock = trimBlock(dirtyRaw, Math.min(220, Math.floor(maxChars * 0.12)));
+  const recentBlock = trimBlock(recentRaw, Math.min(340, Math.floor(maxChars * 0.18)));
+  const activeMapBlock = trimBlock(activeMapRaw, Math.min(340, Math.floor(maxChars * 0.18)));
+  const memBlock = trimBlock(memoryBlock, Math.min(440, Math.floor(maxChars * 0.22)));
+
+  const tailBlocks = [activeMapBlock, memBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean);
+  const tailLen = tailBlocks.reduce((sum, b) => sum + b.length + 2, 0);
+  const passportBudget = Math.max(0, maxChars - tailLen);
+  const passportRaw = passportLines.join('\n').trim();
+  const passportBlock = passportRaw ? trimBlock(passportRaw, passportBudget) : '';
+
+  const ordered = [passportBlock, ...tailBlocks].filter(Boolean).join('\n\n');
   const seen = new Set<string>();
-  let output = sections.join('\n').split(/\r?\n/).filter((line) => {
+  let output = ordered.split(/\r?\n/).filter((line) => {
     const k = line.trim().replace(/\s+/g, ' ').toLowerCase();
     return !k || (!seen.has(k) && (seen.add(k), true));
   }).join('\n').trim();
   if (output.length > maxChars) {
-    const cut = output.slice(0, maxChars - 40);
-    output = `${cut.slice(0, Math.max(cut.lastIndexOf('\n'), 1))}\n...[capped]`;
+    const cut = output.slice(0, maxChars - 16);
+    const nl = cut.lastIndexOf('\n');
+    output = `${cut.slice(0, nl > 0 ? nl : cut.length).trimEnd()}\n...[capped]`;
   }
   const finalCheck = detectPromptInjection(output);
   if (finalCheck.isPoisoned) output = finalCheck.neutralizedText;

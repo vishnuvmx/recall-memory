@@ -854,6 +854,94 @@ test('Stage 3 Verification (Check B): Cache correctness across uncommitted edits
   });
 });
 
+test('Unified cross-model handoff: 3-turn trail, live uncommitted git files, and safe pending proposal count', () => {
+  makeTempProject((dir) => {
+    const runGit = (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+    runGit(['init']);
+    runGit(['config', 'user.email', 'test@recall.local']);
+    runGit(['config', 'user.name', 'Recall Test']);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'app.ts'), 'export const appVersion = 1;\n', 'utf8');
+    initProject(dir);
+    runGit(['add', '.']);
+    runGit(['commit', '-m', 'init']);
+
+    // 1. Record 3 distinct turns so CURRENT_STATE.md retains the 3-turn trail
+    const recallDir = path.join(dir, '.recall');
+    recordCheckpoint(dir, recallDir, 'Turn 1: scaffolded router', { model: 'Model A' });
+    recordCheckpoint(dir, recallDir, 'Turn 2: added auth middleware', { model: 'Model A' });
+    recordCheckpoint(dir, recallDir, 'Turn 3: wiring rate limiter', { model: 'Model B' });
+
+    // 2. Simulate mid-turn quota abort: edit a tracked file WITHOUT firing Stop checkpoint
+    fs.writeFileSync(path.join(dir, 'src', 'app.ts'), 'export const appVersion = 2;\n', 'utf8');
+
+    // 3. Add a proposed memory whose content MUST stay redacted while count is surfaced
+    propose(dir, {
+      title: 'Hidden unapproved cache rule',
+      type: 'decision',
+      text: 'SECRET_UNAPPROVED_MARKER',
+    });
+
+    const injected = buildSanitizedInjectionContext(dir);
+    assert.match(injected, /## Recent Session Context/);
+    assert.match(injected, /Turn 3: wiring rate limiter/);
+    assert.match(injected, /Turn 2: added auth middleware/);
+    assert.match(injected, /Turn 1: scaffolded router/);
+    assert.match(injected, /## Uncommitted Changes \(Live Workspace\)/);
+    assert.match(injected, /src\/app\.ts/);
+    assert.match(injected, /Pending review: 1 proposed memory item\(s\)/);
+    assert.doesNotMatch(injected, /SECRET_UNAPPROVED_MARKER/);
+    assert.doesNotMatch(injected, /Hidden unapproved cache rule/);
+  });
+});
+
+test('SessionStart budget allocator preserves handoff, dirty files, and memory hits even when PASSPORT.md is 4,200 chars', () => {
+  makeTempProject((dir) => {
+    const runGit = (args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+    runGit(['init']);
+    runGit(['config', 'user.email', 'test@recall.local']);
+    runGit(['config', 'user.name', 'Recall Test']);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'router.ts'), 'export function routeLogin() { return true; }\n', 'utf8');
+    initProject(dir);
+    runGit(['add', '.']);
+    runGit(['commit', '-m', 'init']);
+
+    agentRemember(dir, {
+      title: 'Login rate limit invariant',
+      type: 'decision',
+      tags: ['auth', 'login'],
+      text: 'Cap failed login attempts to 5 per minute per IP in src/router.ts.',
+    });
+    propose(dir, { title: 'Unapproved draft', type: 'decision', text: 'DO_NOT_LEAK_DRAFT' });
+    recordCheckpoint(dir, path.join(dir, '.recall'), 'Turn 1: reviewed login flow', { referencedFiles: ['src/router.ts'] });
+    recordCheckpoint(dir, path.join(dir, '.recall'), 'Turn 2: added rate limit check', { referencedFiles: ['src/router.ts'] });
+    fs.writeFileSync(path.join(dir, 'src', 'router.ts'), 'export function routeLogin() { return false; }\n', 'utf8');
+
+    // Simulate a realistic 4,200-char PASSPORT.md (> default 2,200-char injection budget)
+    const bigLines = ['# Project Passport (Non-Volatile Blueprint)', '', '## 1. Identity & Tech Stack', '- **Project**: `big-prod-repo`', ''];
+    let i = 0;
+    while (bigLines.join('\n').length < 4100) {
+      bigLines.push(`- \`src/module_${i}.ts\`: \`exportHandler${i}\`, \`validateInput${i}\`, \`serializeOutput${i}\``);
+      i++;
+    }
+    fs.writeFileSync(path.join(dir, '.recall', 'PASSPORT.md'), bigLines.join('\n').slice(0, 4200), 'utf8');
+
+    const out = buildSanitizedInjectionContext(dir, { query: 'login rate limit' });
+    assert.ok(out.length <= 2200, `Expected <= 2200 chars, got ${out.length}`);
+    assert.match(out, /big-prod-repo/);
+    assert.match(out, /## Active Working Files & Symbol Map/);
+    assert.match(out, /## Relevant Active Memory/);
+    assert.match(out, /Login rate limit invariant/);
+    assert.match(out, /## Recent Session Context/);
+    assert.match(out, /Turn 2: added rate limit check/);
+    assert.match(out, /## Uncommitted Changes \(Live Workspace\)/);
+    assert.match(out, /src\/router\.ts/);
+    assert.match(out, /Pending review: 1 proposed memory item\(s\)/);
+    assert.doesNotMatch(out, /DO_NOT_LEAK_DRAFT/);
+  });
+});
+
 
 
 
