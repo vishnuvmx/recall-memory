@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "recall-memory",
+  "displayName": "Recall Memory",
+  "version": "0.6.0",
+  "description": "Local-first Markdown + SQLite FTS5 project memory with automatic SessionStart/Stop hooks and zero network calls or MCP overhead.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Initialize Recall memory for this repository with recall init",
+    "Look up past architectural decisions and conventions for this task",
+    "Check project memory health with recall doctor"
+  ],
+  "author": {
+    "name": "vishnuvmx",
+    "url": "https://github.com/vishnuvmx"
+  },
+  "homepage": "https://github.com/vishnuvmx/recall-memory#readme",
+  "repository": "https://github.com/vishnuvmx/recall-memory",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "local-first",
+    "markdown",
+    "sqlite",
+    "context"
+  ]
+}
