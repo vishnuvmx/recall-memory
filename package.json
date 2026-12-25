@@ -54,7 +54,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "pretest": "npm run build",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test tests/recall.test.mjs",
     "sync": "node dist/cli/index.js sync",
     "prepare": "git config core.hooksPath .githooks || true",
     "prepublishOnly": "npm run typecheck && npm test"

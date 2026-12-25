@@ -12,7 +12,7 @@
 ## 2. Verified Commands
 - `npm run build` → `tsc -p tsconfig.build.json`
 - `npm run typecheck` → `tsc --noEmit`
-- `npm run test` → `node --test tests/*.test.mjs`
+- `npm run test` → `node --test tests/recall.test.mjs`
 - `npm run sync` → `node dist/cli/index.js sync`
 
 ## 3. Non-Volatile Rules, Decisions & Invariants
