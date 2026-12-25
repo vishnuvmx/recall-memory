@@ -32,11 +32,11 @@
 
 ## 4. Core Modules & Exported Surface
 - `src/cli/index.ts`: `cwd`, `print`, `collect`, `parseType`, `parseLimit`
-- `src/core/agent.ts`: `agentFilePath`, `agentState`, `syncClaudeBridge`, `resolveRecallCliPath`, `syncAllAgentIntegrations`
+- `src/core/agent.ts`: `agentState`, `resolveRecallCliPath`, `syncAllAgentIntegrations`, `HOOK_NAME`, `HOOK_COMMAND`
 - `src/core/chat-sync.ts`: `parseTranscriptTail`, `extractDurableInsights`, `extractWorkspaceFileReferences`, `ParsedChatTurn`, `ExtractedInsight`
 - `src/core/checkpoint.ts`: `getCurrentTimestamp`, `parseSessionLogEntries`, `pruneSessionLog`, `pruneSessions`, `buildActiveFileSymbolMap`
 - `src/core/config.ts`: `configPath`, `defaultConfig`, `loadConfig`, `writeConfig`
-- `src/core/conflict.ts`: `isMemoryExpired`, `supersedeMemory`, `deprecateMemory`, `detectConflicts`, `ConflictCheckResult`
+- `src/core/conflict.ts`: `isMemoryExpired`, `supersedeMemory`, `deprecateMemory`, `getMemoryLineage`, `memoriesForFile`
 - `src/core/cost.ts`: `estimateTokens`, `costReport`, `CostLine`, `ContextMetrics`, `CostReport`
 - `src/core/doctor.ts`: `runDoctor`, `Check`
 - `src/core/git.ts`: `hasGitDir`, `gitInfo`, `gitHeadSha`, `recallChanges`, `repoChanges`

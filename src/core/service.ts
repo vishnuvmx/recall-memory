@@ -21,7 +21,7 @@ import { loadFingerprint, saveFingerprint, syncPassport, type PassportSyncResult
 import { requireInitialized, type Project } from './project.js';
 import { search, stem, tokenize, type SearchHit, type SearchOptions } from './retrieval.js';
 import { hybridSearch, type HybridSearchHit } from './hybrid-retrieval.js';
-import { detectConflicts } from './conflict.js';
+import { detectConflicts, deprecateMemory, getMemoryLineage, memoriesForFile, supersedeMemory } from './conflict.js';
 import { getSharedSqliteStore } from './sqlite-store.js';
 import { where, type WhereHit } from './where.js';
 import { PROFILE_BUDGETS, type ProfileTier, type WriteMode } from '../schemas/index.js';
@@ -138,7 +138,7 @@ export interface RememberResult {
 }
 
 /**
- * The write path for agents (CLI `remember` and MCP `recall_remember`).
+ * The write path for agents (CLI `remember`).
  * - `writes: auto` (default): active immediately, so memory is useful without human ceremony.
  * - `writes: review` or RECALL_AGENT=1: lands as `proposed`.
  * An exact normalized title match updates the existing memory in place; fuzzy near-duplicates
@@ -220,6 +220,35 @@ export function archive(start: string, id: string): Memory {
   appendChangelog(p.recallDir, 'archive', m);
   refreshDerivedStores(p, [m]);
   return m;
+}
+
+export function supersede(start: string, oldId: string, newId: string, reason?: string): Memory {
+  const p = requireInitialized(start);
+  findMemory(p.recallDir, newId);
+  const m = supersedeMemory(p.recallDir, oldId, newId, reason);
+  appendChangelog(p.recallDir, 'supersede', m);
+  refreshDerivedStores(p, [m]);
+  return m;
+}
+
+export function deprecate(start: string, id: string, reason: string): Memory {
+  const p = requireInitialized(start);
+  const m = deprecateMemory(p.recallDir, id, reason);
+  appendChangelog(p.recallDir, 'deprecate', m);
+  refreshDerivedStores(p, [m]);
+  return m;
+}
+
+export function history(start: string, id: string): ReturnType<typeof getMemoryLineage> {
+  const p = requireInitialized(start);
+  const all = loadAll(p.recallDir).memories;
+  return getMemoryLineage(all, id);
+}
+
+export function contextForFile(start: string, filePath: string): Memory[] {
+  const p = requireInitialized(start);
+  const all = loadSearchableMemories(p.recallDir);
+  return memoriesForFile(all, filePath);
 }
 
 export function contextHybrid(start: string, query: string, opts: ContextOptions = {}): HybridSearchHit[] {

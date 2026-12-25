@@ -4,7 +4,7 @@ import path from 'node:path';
 import { syncAllAgentIntegrations } from './agent.js';
 import { recordCheckpoint } from './checkpoint.js';
 import { loadConfig } from './config.js';
-import { isMemoryExpired } from './conflict.js';
+import { isMemoryExpired, memoriesForFile } from './conflict.js';
 import { gitHeadSha, hasGitDir, repoChanges } from './git.js';
 import { formatHybridHitsCompact, hybridSearch } from './hybrid-retrieval.js';
 import { rebuildIndex } from './index-builder.js';
@@ -361,7 +361,7 @@ export function syncWorkspace(start: string, opts: SyncWorkspaceOptions = {}): S
   return { root, passportUpdated, mapUpdated, indexRebuilt, sqliteSynced, chatCheckpointRecorded, insightsSaved, ...(agentsSynced ? { agentsSynced } : {}) };
 }
 
-export async function readStdinNonBlocking(timeoutMs = 150): Promise<string> {
+async function readStdinNonBlocking(timeoutMs = 150): Promise<string> {
   if (process.stdin.isTTY) return '';
   return new Promise<string>((resolve) => {
     const chunks: Buffer[] = [];
@@ -414,14 +414,28 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   if (!p.initialized) return '';
   const { recallDir } = p;
   let budget = 550;
-  if (opts.maxTokens === undefined) {
-    try {
-      const val = (JSON.parse(fs.readFileSync(path.join(recallDir, 'config.json'), 'utf8')) as { injectionBudgetTokens?: unknown }).injectionBudgetTokens;
-      if (typeof val === 'number' && Number.isInteger(val) && val > 0 && val <= 4000) budget = val;
-    } catch { /* default */ }
-  }
+  let injectionMode: 'direct' | 'advisory' = 'direct';
+  try {
+    const cfgRaw = JSON.parse(fs.readFileSync(path.join(recallDir, 'config.json'), 'utf8')) as { injectionBudgetTokens?: unknown; injectionMode?: unknown };
+    if (opts.maxTokens === undefined && typeof cfgRaw.injectionBudgetTokens === 'number' && Number.isInteger(cfgRaw.injectionBudgetTokens) && cfgRaw.injectionBudgetTokens > 0 && cfgRaw.injectionBudgetTokens <= 4000) {
+      budget = cfgRaw.injectionBudgetTokens;
+    }
+    if (cfgRaw.injectionMode === 'advisory' || cfgRaw.injectionMode === 'direct') {
+      injectionMode = cfgRaw.injectionMode;
+    }
+  } catch { /* default */ }
   const maxTokens = opts.maxTokens ?? budget;
   const maxChars = Math.min(opts.maxChars ?? maxTokens * 4, maxTokens * 4);
+  if (injectionMode === 'advisory') {
+    const dirty = hasGitDir(p.root) ? (repoChanges(p.root) ?? []).filter((f) => !f.startsWith('.recall/')).slice(0, 5) : [];
+    const lines = [
+      'Recall project memory is initialized in `.recall/`.',
+      'Query on demand: `recall context "<topic>"`, `recall context --file <path>`, or `recall where <symbol>`.',
+      'Read `.recall/PASSPORT.md` for architecture and `.recall/CURRENT_STATE.md` for prior session state.',
+    ];
+    if (dirty.length) lines.push(`Dirty files: ${dirty.filter(isSafeLine).map((f) => `\`${f}\``).join(', ')}`);
+    return lines.join('\n').slice(0, maxChars);
+  }
   const query = opts.query ? stripPromptWrappers(opts.query).trim() : '';
   const liveDirty = hasGitDir(p.root) ? (repoChanges(p.root) ?? []).filter((f) => !f.startsWith('.recall/')).slice(0, 12) : [];
   const passportPath = path.join(recallDir, 'PASSPORT.md');
@@ -432,7 +446,7 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   const stateKey = `${statTag(passportPath, 'no-p')}|${statTag(currentStatePath, 'no-cs')}|${computeRecallFilesStatKey(recallDir)}|${liveDirty.join(',')}`;
   const cachePath = path.join(recallDir, '.cache', 'injection-cache.json');
   const fp = loadFingerprint(recallDir);
-  const makeKey = (memHash: string): string => sha256(`v5\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
+  const makeKey = (memHash: string): string => sha256(`v6\0${stateKey}\0${memHash}\0${query.toLowerCase()}\0${maxChars}`);
   const fastKey = fp.memoriesHash ? makeKey(fp.memoriesHash) : undefined;
 
   const readCache = (field: 'fastKey' | 'key', val?: string): string | null => {
@@ -535,23 +549,49 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
 
   // Reserve bounded slots for dynamic handoff sections first so a full 4,200-char PASSPORT.md
   // never starves live edits, recent turns, symbol map, memory hits, or pending proposal count.
+  const dirtyMemoryIds = new Set<string>();
+  const dirtyMemoryLines: string[] = [];
+  if (liveDirty.length && safeActive.length) {
+    for (const f of liveDirty.slice(0, 6)) {
+      for (const m of memoriesForFile(safeActive, f)) {
+        if (m.id.startsWith('doc_') || dirtyMemoryIds.has(m.id)) continue;
+        dirtyMemoryIds.add(m.id);
+        dirtyMemoryLines.push(`- \`${f}\`: **${m.title}** _(${m.id})_`);
+        if (dirtyMemoryLines.length >= 3) break;
+      }
+      if (dirtyMemoryLines.length >= 3) break;
+    }
+  }
   const activeMapRaw = mapLines.length ? ['## Active Working Files & Symbol Map (Skip File Discovery)', ...mapLines].join('\n') : '';
   const recentRaw = recentCtxLines.length ? ['## Recent Session Context', ...recentCtxLines].join('\n') : '';
-  const dirtyRaw = liveDirty.length ? ['## Uncommitted Changes (Live Workspace)', ...liveDirty.filter(isSafeLine).map((f) => `- \`${f}\``)].join('\n') : '';
+  const dirtyRaw = liveDirty.length
+    ? ['## Uncommitted Changes (Live Workspace)', ...liveDirty.filter(isSafeLine).map((f) => `- \`${f}\``), ...dirtyMemoryLines].join('\n')
+    : '';
   const pendingRaw = proposedCount > 0 ? `Pending review: ${proposedCount} proposed memory item(s) — run \`recall review\` to approve or archive.` : '';
 
+  const coreModulesIdx = cleanedPassport.indexOf('## 4. Core Modules & Exported Surface');
+  const coreModuleNames = coreModulesIdx === -1
+    ? []
+    : cleanedPassport
+        .slice(coreModulesIdx)
+        .split(/\r?\n/)
+        .map((l) => /^-\s+`([^`]+)`/.exec(l.trim())?.[1])
+        .filter((x): x is string => Boolean(x))
+        .slice(0, 12);
+  const coreModulesRaw = coreModuleNames.length ? `## Core Modules\n${coreModuleNames.map((f) => `\`${f}\``).join(', ')}` : '';
+
   const pendingBlock = trimBlock(pendingRaw, Math.min(110, Math.floor(maxChars * 0.12)));
-  const dirtyBlock = trimBlock(dirtyRaw, Math.min(220, Math.floor(maxChars * 0.12)));
+  const dirtyBlock = trimBlock(dirtyRaw, Math.min(260, Math.floor(maxChars * 0.14)));
   const recentBlock = trimBlock(recentRaw, Math.min(340, Math.floor(maxChars * 0.18)));
   const activeMapBlock = trimBlock(activeMapRaw, Math.min(340, Math.floor(maxChars * 0.18)));
   const memCap = Math.min(440, Math.floor(maxChars * 0.22));
   const passportRaw = passportLines.join('\n').trim();
+  const coreReserve = Math.min(220, Math.floor(maxChars * 0.12));
   const nonMemTailLen = [activeMapBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean).reduce((sum, b) => sum + b.length + 2, 0);
   const visiblePassportLower = passportRaw.slice(0, Math.max(0, maxChars - nonMemTailLen - memCap)).replace(/\s+/g, ' ').toLowerCase();
 
   let rawHits: ReturnType<typeof hybridSearch> = [];
   let memoryBlock = '';
-  let memoryRetrieved = 0;
   if (query && safeActive.length) {
     let store;
     try { store = getSharedSqliteStore(recallDir); store.ensureSynced(safeActive); } catch { store = undefined; }
@@ -561,19 +601,20 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
       return normExcerpt.length < 24 || !visiblePassportLower.includes(normExcerpt.slice(0, 48));
     }).slice(0, 4);
     if (uniqueHits.length) {
-      memoryRetrieved = uniqueHits.length;
       memoryBlock = `## Relevant Active Memory\n${formatHybridHitsCompact(uniqueHits, 420, 105)}`;
     }
   } else if (!passportLines.length && !mapLines.length && safeActive.length) {
     const fb = safeActive.slice(0, 8);
-    memoryRetrieved = fb.length;
     memoryBlock = ['# Project Memory (Sanitized Active Rules)', ...fb.map((m) => `- **[${m.type}] ${m.title}** (\`.recall/${m.file}\`)`)].join('\n');
   }
 
   let memBlock = trimBlock(memoryBlock, memCap);
+  const includeModulesCompact = (pb: string): string =>
+    coreModulesRaw && !pb.includes('## 4. Core Modules & Exported Surface') ? trimBlock(coreModulesRaw, coreReserve) : '';
   let tailBlocks = [activeMapBlock, memBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean);
   let tailLen = tailBlocks.reduce((sum, b) => sum + b.length + 2, 0);
-  let passportBlock = passportRaw ? trimBlock(passportRaw, Math.max(0, maxChars - tailLen)) : '';
+  let passportBlock = passportRaw ? trimBlock(passportRaw, Math.max(0, maxChars - tailLen - (coreModulesRaw ? coreReserve + 2 : 0))) : '';
+  let modulesBlock = includeModulesCompact(passportBlock);
 
   if (rawHits.length && passportBlock) {
     const finalPassportLower = passportBlock.replace(/\s+/g, ' ').toLowerCase();
@@ -585,14 +626,14 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
     const nextMemBlock = trimBlock(nextMemRaw, memCap);
     if (nextMemBlock !== memBlock) {
       memBlock = nextMemBlock;
-      memoryRetrieved = filteredHits.length;
       tailBlocks = [activeMapBlock, memBlock, recentBlock, dirtyBlock, pendingBlock].filter(Boolean);
       tailLen = tailBlocks.reduce((sum, b) => sum + b.length + 2, 0);
-      passportBlock = passportRaw ? trimBlock(passportRaw, Math.max(0, maxChars - tailLen)) : '';
+      passportBlock = passportRaw ? trimBlock(passportRaw, Math.max(0, maxChars - tailLen - (coreModulesRaw ? coreReserve + 2 : 0))) : '';
+      modulesBlock = includeModulesCompact(passportBlock);
     }
   }
 
-  const ordered = [passportBlock, ...tailBlocks].filter(Boolean).join('\n\n');
+  const ordered = [passportBlock, modulesBlock, ...tailBlocks].filter(Boolean).join('\n\n');
   const seen = new Set<string>();
   let output = ordered.split(/\r?\n/).filter((line) => {
     const k = line.trim().replace(/\s+/g, ' ').toLowerCase();
@@ -608,18 +649,45 @@ export function buildSanitizedInjectionContext(start: string, opts: InjectionOpt
   if (finalCheck.isPoisoned) output = finalCheck.neutralizedText;
   output = redactSecrets(output).redacted;
 
+  const memSectionMatch = /## Relevant Active Memory\n([\s\S]*?)(?:\n## |$)/.exec(output);
+  const renderedMemCount = memSectionMatch
+    ? (memSectionMatch[1] ?? '').split('\n').filter((l) => l.startsWith('- ')).length
+    : output.includes('# Project Memory (Sanitized Active Rules)')
+      ? output.split('\n').filter((l) => l.startsWith('- ')).length
+      : 0;
+
   try {
     const metrics = {
       assembledAt: new Date().toISOString(),
       chars: output.length,
       estimatedTokens: Math.ceil(output.length / 4),
       evidenceRetrieved: 0,
-      memoryRetrieved: output.includes('## Relevant Active Memory') || output.includes('# Project Memory (Sanitized Active Rules)') ? memoryRetrieved : 0,
+      memoryRetrieved: renderedMemCount,
       budgetTokens: maxTokens,
     };
     atomicWrite(cachePath, `${JSON.stringify({ key: cacheKey, fastKey, context: output, metrics }, null, 2)}\n`);
   } catch { /* non-fatal */ }
   return output;
+}
+
+function buildPromptRecallContext(start: string, query: string, maxTokens = 200): string {
+  const cleanQuery = stripPromptWrappers(query).trim();
+  if (!cleanQuery) return '';
+  const p = findProject(start);
+  if (!p.initialized) return '';
+  const safeActive = loadSearchableMemories(p.recallDir).filter(
+    (m) => m.status === 'active' && !m.deprecated && !isMemoryExpired(m) && isSafeLine(`${m.title}\n${m.body}`),
+  );
+  if (!safeActive.length) return '';
+  let store;
+  try { store = getSharedSqliteStore(p.recallDir); store.ensureSynced(safeActive); } catch { store = undefined; }
+  const hits = hybridSearch(safeActive, cleanQuery, { limit: 3, includeProposed: false, includeArchived: false, includeSuperseded: false, sqliteStore: store });
+  if (!hits.length) return '';
+  const maxChars = maxTokens * 4;
+  let output = `## Relevant Project Memory\n${formatHybridHitsCompact(hits, maxChars - 32, maxTokens)}`;
+  const check = detectPromptInjection(output);
+  if (check.isPoisoned) output = check.neutralizedText;
+  return redactSecrets(output).redacted.slice(0, maxChars);
 }
 
 export function processLifecycleHookInput(rawStdin: string, fallbackCwd = process.cwd()): string {
@@ -640,18 +708,27 @@ export function processLifecycleHookInput(rawStdin: string, fallbackCwd = proces
   const isAgy = Boolean(agyEvent) || (!claudeEvent && (Array.isArray(pl.workspacePaths) || typeof pl.conversationId === 'string' || typeof pl.artifactDirectoryPath === 'string' || typeof pl.terminationReason === 'string' || typeof pl.executionNum === 'number'));
   const conversationId = str(pl.conversationId) || str(pl.session_id) || str(pl.conversation_id);
 
-  if (eventName === 'SessionStart' || eventName === 'UserPromptSubmit' || eventName === 'PreInvocation') {
+  if (eventName === 'UserPromptSubmit') {
+    try {
+      const promptQuery = str(pl.prompt) || str(pl.lastUserInput) || '';
+      const additionalContext = buildPromptRecallContext(startDir, promptQuery);
+      if (!additionalContext) return '{}';
+      return JSON.stringify({ hookSpecificOutput: { hookEventName: eventName, additionalContext } });
+    } catch { return '{}'; }
+  }
+
+  if (eventName === 'SessionStart' || eventName === 'PreInvocation') {
     try {
       const additionalContext = buildSanitizedInjectionContext(startDir, { query: str(pl.prompt) || str(pl.lastUserInput) });
       if (!additionalContext) return '{}';
-      return isAgy && eventName !== 'UserPromptSubmit'
+      return isAgy
         ? JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: additionalContext } }] })
         : JSON.stringify({ hookSpecificOutput: { hookEventName: eventName, additionalContext } });
     } catch { return '{}'; }
   }
 
-  const isAgyStop = (isAgy && eventName === 'Stop') || typeof pl.terminationReason === 'string' || typeof pl.executionNum === 'number';
-  const hasSignal = eventName === 'Stop' || isAgyStop || typeof pl.transcriptPath === 'string' || typeof pl.transcript_path === 'string' || typeof pl.lastUserInput === 'string' || typeof pl.prompt === 'string' || typeof pl.response === 'string';
+  const isAgyStop = (isAgy && eventName.toLowerCase() === 'stop') || typeof pl.terminationReason === 'string' || typeof pl.executionNum === 'number';
+  const hasSignal = eventName.toLowerCase() === 'stop' || isAgyStop || typeof pl.transcriptPath === 'string' || typeof pl.transcript_path === 'string' || typeof pl.lastUserInput === 'string' || typeof pl.prompt === 'string' || typeof pl.response === 'string';
   if (!hasSignal) return '{}';
 
   try {

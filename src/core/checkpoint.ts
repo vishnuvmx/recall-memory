@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.js';
 import { repoChanges } from './git.js';
-import { extractLandmarks, loadLandmarksCache } from './landmarks.js';
+import { extractLandmarks, isCacheStatFresh, loadLandmarksCache } from './landmarks.js';
 import { redactSecrets } from '../security/secrets.js';
 import { atomicWrite, resolveInside, today } from '../utils/fs.js';
 
@@ -146,9 +146,9 @@ export function buildActiveFileSymbolMap(root: string, files: string[], recallDi
     let lineCount = 0;
     let symbols: Array<{ name: string; line: number }> = [];
     const cached = store?.files[rel];
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      lineCount = cached.totalLines;
-      symbols = cached.landmarks.filter((lm) => lm.kind !== 'section').slice(0, 12);
+    if (isCacheStatFresh(cached, stat, true)) {
+      lineCount = cached!.totalLines;
+      symbols = cached!.landmarks.filter((lm) => lm.kind !== 'section').slice(0, 12);
     } else {
       try {
         const content = fs.readFileSync(abs, 'utf8');

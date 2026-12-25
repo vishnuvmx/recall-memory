@@ -8,7 +8,7 @@ import { applyManagedBlock, extractManagedBlock, removeManagedBlock } from '../u
 
 export type AgentState = 'missing_file' | 'no_block' | 'outdated' | 'installed';
 
-export function agentFilePath(root: string, agentFile: string): string {
+function agentFilePath(root: string, agentFile: string): string {
   return resolveInside(root, agentFile);
 }
 
@@ -23,7 +23,7 @@ export function agentState(root: string, agentFile: string): AgentState {
 /**
  * If CLAUDE.md exists and agentFile is AGENTS.md, ensure CLAUDE.md imports @AGENTS.md
  */
-export function syncClaudeBridge(root: string, agentFile: string): void {
+function syncClaudeBridge(root: string, agentFile: string): void {
   if (agentFile !== 'AGENTS.md') return;
   try {
     const claudePath = resolveInside(root, 'CLAUDE.md');
@@ -42,7 +42,7 @@ export function syncClaudeBridge(root: string, agentFile: string): void {
 const NATIVELY_LOADED = new Set(['AGENTS.md', 'GEMINI.md']);
 
 export const HOOK_NAME = 'recall-session-checkpoint';
-export const LEGACY_HOOK_COMMAND = 'recall checkpoint --hook';
+const LEGACY_HOOK_COMMAND = 'recall checkpoint --hook';
 
 const SELF_CLI_PATH = fileURLToPath(new URL('../cli/index.js', import.meta.url));
 
@@ -107,7 +107,7 @@ export function resolveRecallCliPath(
  * `recall` if present, and gracefully outputs `{}` (exit 0) if the executable is missing.
  */
 export const HOOK_COMMAND =
-  `node -e "const fs=require('fs'),path=require('path'),cp=require('child_process');const envCli=process.env.RECALL_CLI_PATH;let cli='';if(typeof envCli==='string'){if(envCli&&fs.existsSync(envCli))cli=envCli;}else{let d=process.cwd();for(let i=0;i<6;i++){const cands=[path.join(d,'node_modules','@vishnuvmx','recall-memory','dist','cli','index.js'),path.join(d,'node_modules','recall-memory','dist','cli','index.js'),path.join(d,'dist','cli','index.js')];const hint=path.join(d,'.recall','.cache','cli-path.txt');if(fs.existsSync(hint)){try{const hp=fs.readFileSync(hint,'utf8').trim();if(hp)cands.push(hp);}catch{}}const hit=cands.find(p=>fs.existsSync(p));if(hit){cli=hit;break;}const p=path.dirname(d);if(p===d)break;d=p;}}if(cli){const r=cp.spawnSync(process.execPath,[cli,'checkpoint','--hook'],{stdio:['inherit','pipe','ignore'],encoding:'utf8'});process.stdout.write((r.stdout||'').trim()||'{}');}else if(typeof envCli==='undefined'){const r=cp.spawnSync('recall',['checkpoint','--hook'],{stdio:['inherit','pipe','ignore'],encoding:'utf8',shell:process.platform==='win32'});process.stdout.write(r.status===0&&(r.stdout||'').trim()?r.stdout.trim():'{}');}else{process.stdout.write('{}');}"`;
+  `node -e "const fs=require('fs'),path=require('path'),cp=require('child_process');const envCli=process.env.RECALL_CLI_PATH;let cli='';if(typeof envCli==='string'){if(envCli&&fs.existsSync(envCli))cli=envCli;}else{let d=process.cwd();for(let i=0;i<6;i++){const cands=[path.join(d,'node_modules','@vishnuvmx','recall-memory','dist','cli','index.js'),path.join(d,'node_modules','recall-memory','dist','cli','index.js'),path.join(d,'dist','cli','index.js')];const hint=path.join(d,'.recall','.cache','cli-path.txt');if(fs.existsSync(hint)){try{const hp=fs.readFileSync(hint,'utf8').trim();if(hp)cands.push(hp);}catch{}}const hit=cands.find(p=>fs.existsSync(p));if(hit){cli=hit;break;}const p=path.dirname(d);if(p===d)break;d=p;}}if(cli){const r=cp.spawnSync(process.execPath,[cli,'checkpoint','--hook'],{stdio:['inherit','pipe','ignore'],encoding:'utf8',timeout:12000});process.stdout.write((r.stdout||'').trim()||'{}');}else if(typeof envCli==='undefined'){const r=cp.spawnSync('recall',['checkpoint','--hook'],{stdio:['inherit','pipe','ignore'],encoding:'utf8',timeout:12000,shell:process.platform==='win32'});process.stdout.write(r.status===0&&(r.stdout||'').trim()?r.stdout.trim():'{}');}else{process.stdout.write('{}');}"`;
 
 function writeIfChanged(file: string, content: string): void {
   if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === content) return;
@@ -325,7 +325,7 @@ export function syncAllAgentIntegrations(
  * Antigravity integration: static content only. Nothing here depends on session state, so repeated
  * calls are byte-stable and never invalidate prompt caches.
  */
-export function syncAntigravitySupport(root: string, agentFile = 'AGENTS.md'): void {
+function syncAntigravitySupport(root: string, agentFile = 'AGENTS.md'): void {
   try {
     const agentsDir = resolveInside(root, '.agents');
     syncRuleFile(path.join(agentsDir, 'rules'), agentFile);

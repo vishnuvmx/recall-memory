@@ -155,7 +155,7 @@ export function computeRecallFilesStatKey(recallDir: string): string {
   return crypto.createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 16);
 }
 
-const REPO_FILE_REF_RE = /(?:^|[\s`'"])((?:src|lib|app|packages|scripts|tests|test|cmd|internal)\/[A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java))(?=[\s`'":,.)]|$)/g;
+const REPO_FILE_REF_RE = /(?:^|[\s`'"])((?:src|lib|app|packages|scripts|tests|test|cmd|internal)\/[A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|dart|kt|swift|cs|rb|php|c|cpp|h|hpp))(?=[\s`'":,.)]|$)/g;
 
 export function detectStaleFileRefs(recallDir: string, memories: Memory[]): string[] {
   const repoRoot = path.dirname(path.resolve(recallDir));
@@ -229,7 +229,7 @@ function isBoilerplateDoc(raw: string): boolean {
 /**
  * Loads all structured memories PLUS hand-curated non-volatile Markdown documents
  * (`MEMORY.md` and plain `rules/*.md`) as searchable records so `recall context`
- * and SQLite FTS5/vector search never miss human-authored project rules.
+ * and SQLite FTS5 search never miss human-authored project rules.
  */
 export function loadSearchableMemories(recallDir: string, preloaded?: LoadResult): Memory[] {
   const loaded = preloaded ?? loadAll(recallDir);
@@ -258,6 +258,8 @@ export function loadSearchableMemories(recallDir: string, preloaded?: LoadResult
         sources: [relPath],
         confidence: 1.0,
         evidence: [],
+        extends: [],
+        derivesFrom: [],
         version: 1,
         deprecated: false,
         body: raw.trim(),
@@ -305,6 +307,8 @@ export interface NewMemory {
   expiresAt?: string;
   version?: number;
   supersededBy?: string;
+  extends?: string[];
+  derivesFrom?: string[];
   deprecated?: boolean;
   deprecatedReason?: string;
 }
@@ -326,6 +330,8 @@ function serialize(meta: MemoryMeta, body: string): string {
     ...(meta.expiresAt ? { expiresAt: meta.expiresAt } : {}),
     version: meta.version ?? 1,
     ...(meta.supersededBy ? { supersededBy: meta.supersededBy } : {}),
+    ...(meta.extends && meta.extends.length > 0 ? { extends: meta.extends } : {}),
+    ...(meta.derivesFrom && meta.derivesFrom.length > 0 ? { derivesFrom: meta.derivesFrom } : {}),
     ...(meta.deprecated ? { deprecated: meta.deprecated, deprecatedReason: meta.deprecatedReason } : {}),
   };
   return matter.stringify(`\n${body.trim()}\n`, ordered);
@@ -417,6 +423,8 @@ export function createMemory(recallDir: string, input: NewMemory, preloaded?: Me
       expiresAt: input.expiresAt,
       version: input.version ?? 1,
       supersededBy: input.supersededBy,
+      extends: input.extends ?? [],
+      derivesFrom: input.derivesFrom ?? [],
       deprecated: input.deprecated ?? false,
       deprecatedReason: input.deprecatedReason,
     });
@@ -449,6 +457,8 @@ export interface Patch {
   expiresAt?: string;
   version?: number;
   supersededBy?: string;
+  extends?: string[];
+  derivesFrom?: string[];
   deprecated?: boolean;
   deprecatedReason?: string;
 }
@@ -487,6 +497,8 @@ export function rewriteMemory(recallDir: string, id: string, input: NewMemory): 
     verification: confidence < 0.7 ? 'needs_review' : 'unverified',
     expiresAt: input.expiresAt ?? m.expiresAt,
     supersededBy: input.supersededBy ?? m.supersededBy,
+    extends: [...new Set([...(m.extends ?? []), ...(input.extends ?? [])])],
+    derivesFrom: [...new Set([...(m.derivesFrom ?? []), ...(input.derivesFrom ?? [])])],
     deprecated: input.deprecated ?? m.deprecated,
     deprecatedReason: input.deprecatedReason ?? m.deprecatedReason,
   });

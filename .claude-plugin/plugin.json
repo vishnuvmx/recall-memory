@@ -1,0 +1,36 @@
+{
+  "name": "recall-memory",
+  "version": "1.0.0",
+  "description": "Local-first Markdown + SQLite FTS5 project memory with automatic SessionStart/Stop hooks and zero network calls.",
+  "author": {
+    "name": "vishnuvmx",
+    "url": "https://github.com/vishnuvmx"
+  },
+  "homepage": "https://github.com/vishnuvmx/recall-memory#readme",
+  "repository": "https://github.com/vishnuvmx/recall-memory",
+  "license": "MIT",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook.mjs",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

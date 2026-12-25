@@ -1,6 +1,6 @@
 {
   "name": "@vishnuvmx/recall-memory",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "description": "Zero-maintenance, local-first persistent project memory for AI coding agents.",
   "type": "module",
   "license": "MIT",
@@ -35,6 +35,7 @@
   "files": [
     "dist",
     ".antigravity-plugin",
+    ".claude-plugin",
     "assets",
     "hooks.json",
     "rules",

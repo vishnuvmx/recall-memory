@@ -140,7 +140,6 @@ export function redactSecrets(text: string): { redacted: string; findings: strin
 
   for (const [label, re] of REGEX_PATTERNS) {
     re.lastIndex = 0;
-    let match: RegExpExecArray | null;
     let hasMatch = false;
 
     // Redact regex matches

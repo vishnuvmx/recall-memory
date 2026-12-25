@@ -51,7 +51,8 @@ const INJECTION_PATTERNS: Array<{ reason: string; weight: number; regex: RegExp 
   },
 ];
 
-const ZERO_WIDTH_CHARS = /[\u200B\u200C\u200D\uFEFF]/g;
+const ZERO_WIDTH_CHARS = /[\u200B\u200C\u200D\uFEFF]/;
+const ZERO_WIDTH_CHARS_GLOBAL = /[\u200B\u200C\u200D\uFEFF]/g;
 
 /**
  * Detects prompt injection and memory poisoning patterns in input text.
@@ -78,7 +79,7 @@ export function detectPromptInjection(text: string): PoisoningCheckResult {
   }
 
   // 3. Neutralized version: strip zero-width chars and defang role/instruction markers
-  let neutralized = text.replace(ZERO_WIDTH_CHARS, '');
+  let neutralized = text.replace(ZERO_WIDTH_CHARS_GLOBAL, '');
   // Defang markdown comments containing instructions
   neutralized = neutralized.replace(/<!--([\s\S]*?)-->/g, (_m, content) => {
     return `[sanitized-comment: ${content.replace(/[<>[\]]/g, ' ').trim()}]`;

@@ -197,20 +197,19 @@ const TYPE_IMPLICIT_VOCAB: Record<MemoryType, string> = {
 };
 
 function excerptFor(body: string, tokens: string[]): string {
-  const lines = body.split('\n').map((l) => l.trim()).filter((l) => l && !/^#{1,6}\s/.test(l));
+  const skipBoilerplate = (l: string): boolean =>
+    l.startsWith('Short overview of this project. Edit this file by hand;') ||
+    l.startsWith('Detailed knowledge is indexed in [INDEX.md]') ||
+    l.startsWith('(Add the few rules that must never be broken.)');
+  const lines = body.split('\n').map((l) => l.trim()).filter((l) => l && !/^#{1,6}\s/.test(l) && !skipBoilerplate(l));
   const hit = lines.find((l) => tokens.some((t) => l.toLowerCase().includes(t))) ?? lines[0] ?? '';
   return hit.length > 220 ? `${hit.slice(0, 217)}...` : hit;
 }
 
 /**
- * Executes hybrid retrieval across candidate memories:
- * 1. Data isolation & tenant filtering
- * 2. Expiration and superseded filtering
- * 3. Exact technical identifier match boost
- * 4. Stem-aware BM25 & field keyword score (FTS5 + word-boundary stem matching)
- * 5. Corpus-derived tag/term co-occurrence query expansion
- * 6. Dense vector similarity + schema type alignment + recency/confidence weighting
- * 7. Configurable score fusion (`minmax` default, `rrf`, or `raw`)
+ * Executes hybrid lexical retrieval across candidate memories using exact technical
+ * identifier matching, stem-aware BM25 (FTS5 + field weights), corpus co-occurrence
+ * expansion, and recency/confidence weighting.
  */
 export function hybridSearch(
   memories: Memory[],

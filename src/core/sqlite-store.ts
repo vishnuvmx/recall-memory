@@ -117,7 +117,8 @@ export class SqliteMemoryStore {
         title,
         tags,
         body,
-        tokenize = 'porter unicode61'
+        tokenize = 'porter unicode61',
+        prefix = '2,3'
       );
 
       CREATE TABLE IF NOT EXISTS recall_meta (
@@ -146,6 +147,8 @@ export class SqliteMemoryStore {
       supersededBy: r.superseded_by ?? undefined,
       deprecated: r.deprecated === 1,
       deprecatedReason: r.deprecated_reason ?? undefined,
+      extends: [],
+      derivesFrom: [],
       tags: JSON.parse(r.tags || '[]'),
       sources: JSON.parse(r.sources || '[]'),
     };
@@ -204,33 +207,6 @@ export class SqliteMemoryStore {
     this.db.prepare('INSERT INTO memories_fts (id, title, tags, body) VALUES (?, ?, ?, ?);').run(m.id, m.title, (m.tags ?? []).join(' '), m.body);
   }
 
-  /**
-   * Upserts a memory synchronously inside a short transaction,
-   * guaranteeing read-after-write consistency.
-   */
-  upsertMemorySync(m: Memory): void {
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      this.upsertMemoryRowInTx(m);
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      this.db.exec('ROLLBACK;');
-      throw err;
-    }
-  }
-
-  deleteMemorySync(id: string): void {
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      this.db.prepare('DELETE FROM memories WHERE id = ?;').run(id);
-      this.db.prepare('DELETE FROM memories_fts WHERE id = ?;').run(id);
-      this.db.exec('COMMIT;');
-    } catch (err) {
-      this.db.exec('ROLLBACK;');
-      throw err;
-    }
-  }
-
   getMemory(id: string): Memory | undefined {
     const row = this.db.prepare('SELECT * FROM memories WHERE id = ?;').get(id) as DbMemoryRow | undefined;
     return row ? this.rowToMemory(row) : undefined;
@@ -253,11 +229,12 @@ export class SqliteMemoryStore {
     // tokens that have multiple morphological stem candidates.
     const clauses = new Set<string>();
     for (const w of tokens) {
+      const escaped = w.replace(/"/g, '""');
       const stems = [w, ...stemCandidates(w)].filter((s) => s.length >= 4).sort((a, b) => a.length - b.length);
       if (stems.length > 0) {
-        clauses.add(`"${stems[0]!}"*`);
+        clauses.add(`"${stems[0]!.replace(/"/g, '""')}"*`);
       } else {
-        clauses.add(`"${w}"`);
+        clauses.add(`"${escaped}"`);
       }
     }
     const cleaned = [...clauses].join(' OR ');
@@ -306,7 +283,6 @@ export class SqliteMemoryStore {
         if (!incomingIds.has(id)) {
           this.db.prepare('DELETE FROM memories WHERE id = ?;').run(id);
           this.db.prepare('DELETE FROM memories_fts WHERE id = ?;').run(id);
-          this.db.prepare('DELETE FROM embeddings WHERE id = ?;').run(id);
         }
       }
 

@@ -2,6 +2,22 @@
 
 All notable changes to `@vishnuvmx/recall-memory` are documented in this file.
 
+## [1.0.0] - 2026-12-25
+
+### Added
+- **Lifecycle CLI & lineage graph:** Added `recall supersede <oldId> <newId>`, `recall deprecate <id> --reason`, `recall history <id>`, and `recall context --file <path>`, plus optional `extends` and `derivesFrom` frontmatter edges.
+- **Injection modes & focused prompt recall:** Added `injectionMode: "direct" | "advisory"` in `.recall/config.json` and focused `UserPromptSubmit` retrieval returning only matching memories without repeating `PASSPORT.md`.
+- **SessionStart upgrades:** Reserved a compact `## Core Modules` slot so section 4 is not truncated out, and surfaced active memories linked to uncommitted Git files.
+- **Multi-provider plugin manifest:** Added `.claude-plugin/plugin.json` sharing `scripts/hook.mjs` and included `.claude-plugin` in `package.json` `files`.
+
+### Fixed
+- **SQLite delete sync crash:** Removed dead `DELETE FROM embeddings` statement from `syncFromMarkdown()`.
+- **Security & hygiene:** Fixed stateful `/g` regex bug on `ZERO_WIDTH_CHARS` in `poisoning.ts`, escaped double quotes in FTS5 queries, added `prefix = '2,3'` to `memories_fts`, called `closeSharedSqliteStore()` on CLI exit, fixed `metrics.memoryRetrieved` counting, skipped `MEMORY.md` boilerplate in `excerptFor()`, improved `PASSPORT.md` rule deduplication, aligned `isCacheStatFresh` in `checkpoint.ts`, made `Stop` event matching case-insensitive for Cursor, and fixed Node 20 Windows test glob in `package.json`.
+- **Agent docs alignment:** Updated `rules/AGENTS.md`, `skills/recall/SKILL.md`, `.agents/skills/recall/SKILL.md`, and `src/templates/index.ts` to match the live v1.0.0 CLI and include the live-code-wins rule.
+
+### Removed
+- Removed unused `upsertMemorySync` and `deleteMemorySync` methods from `sqlite-store.ts`, unused `match` variable in `secrets.ts`, and tightened internal-only exports in `agent.ts` and `chat-sync.ts`.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added

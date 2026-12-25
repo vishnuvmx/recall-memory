@@ -66,6 +66,47 @@ function diceSimilarity(a: Set<string>, b: Set<string>): number {
  * Detects whether an incoming memory potentially contradicts or replaces existing memories.
  * Flags conflicts as non-blocking `'review'` warnings rather than silently overwriting or superseding.
  */
+export function getMemoryLineage(memories: Memory[], id: string): {
+  memory: Memory | undefined;
+  supersedes: Memory[];
+  supersededBy: Memory[];
+  extends: Memory[];
+  derivesFrom: Memory[];
+} {
+  const byId = new Map(memories.map((m) => [m.id, m]));
+  const memory = byId.get(id);
+  if (!memory) return { memory: undefined, supersedes: [], supersededBy: [], extends: [], derivesFrom: [] };
+
+  const supersedes = memories.filter((m) => m.supersededBy === id);
+  const supersededBy: Memory[] = [];
+  let cursor = memory.supersededBy;
+  const seen = new Set<string>([id]);
+  while (cursor && !seen.has(cursor)) {
+    seen.add(cursor);
+    const next = byId.get(cursor);
+    if (!next) break;
+    supersededBy.push(next);
+    cursor = next.supersededBy;
+  }
+
+  const ext = (memory.extends ?? []).map((x) => byId.get(x)).filter((x): x is Memory => x !== undefined);
+  const drv = (memory.derivesFrom ?? []).map((x) => byId.get(x)).filter((x): x is Memory => x !== undefined);
+  return { memory, supersedes, supersededBy, extends: ext, derivesFrom: drv };
+}
+
+export function memoriesForFile(memories: Memory[], filePath: string): Memory[] {
+  const norm = filePath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').toLowerCase();
+  if (!norm) return [];
+  const base = norm.slice(norm.lastIndexOf('/') + 1);
+  return memories.filter((m) => {
+    if (m.status !== 'active' || m.deprecated || isMemoryExpired(m)) return false;
+    const inSources = m.sources.some((s) => s.replace(/\\/g, '/').toLowerCase().includes(norm));
+    if (inSources) return true;
+    const text = `${m.title}\n${m.body}`.toLowerCase().replace(/\\/g, '/');
+    return text.includes(norm) || (base.length >= 5 && base.includes('.') && text.includes(base));
+  });
+}
+
 export function detectConflicts(existingMemories: Memory[], candidate: NewMemory): ConflictCheckResult {
   const candTitle = candidate.title.toLowerCase().trim();
   const candText = candidate.text.toLowerCase().trim();

@@ -9,8 +9,8 @@ import { initProject } from '../core/init.js';
 import { rebuildIndex } from '../core/index-builder.js';
 import { loadSearchableMemories } from '../core/memory.js';
 import { formatHitsCompact } from '../core/retrieval.js';
-import { agentRemember, approve, approveAll, archive, archiveAll, checkpoint, context, contextHybrid, getProposals, log, map, passport, propose, prune, status, undo, whereIs } from '../core/service.js';
-import { getSharedSqliteStore } from '../core/sqlite-store.js';
+import { agentRemember, approve, approveAll, archive, archiveAll, checkpoint, context, contextForFile, contextHybrid, deprecate, getProposals, history, log, map, passport, propose, prune, status, supersede, undo, whereIs } from '../core/service.js';
+import { closeSharedSqliteStore, getSharedSqliteStore } from '../core/sqlite-store.js';
 import { requireInitialized } from '../core/project.js';
 import { formatWhere } from '../core/where.js';
 import { MEMORY_TYPES, PROFILE_TIERS, type MemoryType, type ProfileTier } from '../schemas/index.js';
@@ -35,7 +35,7 @@ const parseProfile = (v?: string): ProfileTier | undefined => {
 
 const program = new Command('recall')
   .description('Zero-maintenance, local-first project memory for AI coding agents. Plain Markdown, no network.')
-  .version('0.7.0');
+  .version('1.0.0');
 
 program.command('init')
   .description('Create .recall/, non-volatile PASSPORT.md, and install managed agent instructions')
@@ -113,10 +113,43 @@ program.command('archive').description('Archive a memory (kept on disk, excluded
   print(`Archived ${m.id}: ${m.title}`);
 });
 
+program.command('supersede')
+  .description('Mark an older memory as superseded by a newer memory')
+  .argument('<oldId>')
+  .argument('<newId>')
+  .option('--reason <text>', 'why the old memory was replaced')
+  .action((oldId: string, newId: string, o: { reason?: string }) => {
+    const m = supersede(cwd(), oldId, newId, o.reason);
+    print(`Superseded ${m.id} -> ${newId}: ${m.title}`);
+  });
+
+program.command('deprecate')
+  .description('Deprecate and archive a memory with a reason')
+  .argument('<id>')
+  .requiredOption('--reason <text>', 'deprecation reason')
+  .action((id: string, o: { reason: string }) => {
+    const m = deprecate(cwd(), id, o.reason);
+    print(`Deprecated ${m.id}: ${m.title}`);
+  });
+
+program.command('history')
+  .description('Show supersession, extends, and derivesFrom lineage for a memory')
+  .argument('<id>')
+  .action((id: string) => {
+    const lin = history(cwd(), id);
+    if (!lin.memory) throw new RecallError(`No valid memory with id ${id}.`);
+    print(`${lin.memory.id} [${lin.memory.type}, ${lin.memory.status}] ${lin.memory.title}`);
+    for (const s of lin.supersedes) print(`  supersedes: ${s.id} "${s.title}"`);
+    for (const s of lin.supersededBy) print(`  superseded by: ${s.id} "${s.title}"`);
+    for (const e of lin.extends) print(`  extends: ${e.id} "${e.title}"`);
+    for (const d of lin.derivesFrom) print(`  derives from: ${d.id} "${d.title}"`);
+  });
+
 program.command('context')
   .description('Retrieve relevant memories (compact, capped at ~400 tokens)')
-  .argument('<task>', 'task description')
+  .argument('[task]', 'task description')
   .option('-n, --limit <n>', 'max results', parseLimit, 5)
+  .option('--file <path>', 'find active memories referencing a repo file')
   .option('--format <format>', 'text|json', 'text')
   .option('--verbose', 'show scores and status details')
   .option('--type <type>', `filter by type (${MEMORY_TYPES.join('|')})`, parseType)
@@ -124,8 +157,18 @@ program.command('context')
   .option('--include-proposed', 'include unapproved proposals')
   .option('--include-archived', 'include archived memories')
   .option('--no-hybrid', 'use keyword search only')
-  .action((task: string, o: { limit: number; format: string; verbose?: boolean; type?: MemoryType; tag?: string; includeProposed?: boolean; includeArchived?: boolean; hybrid?: boolean }) => {
+  .action((task: string | undefined, o: { limit: number; file?: string; format: string; verbose?: boolean; type?: MemoryType; tag?: string; includeProposed?: boolean; includeArchived?: boolean; hybrid?: boolean }) => {
     if (o.format !== 'text' && o.format !== 'json') throw new RecallError('--format must be text or json.');
+    if (o.file) {
+      const hits = contextForFile(cwd(), o.file).slice(0, o.limit);
+      if (o.format === 'json') {
+        return print(JSON.stringify(hits.map((m) => ({ id: m.id, title: m.title, type: m.type, status: m.status, file: `.recall/${m.file}` })), null, 2));
+      }
+      if (!hits.length) return print('No matching memories found for file.');
+      for (const m of hits) print(`- ${m.title} [${m.type}] .recall/${m.file}`);
+      return;
+    }
+    if (!task) throw new RecallError('Provide a <task> query or --file <path>.');
     const opts = { limit: o.limit, type: o.type, tag: o.tag, includeProposed: !!o.includeProposed, includeArchived: !!o.includeArchived, hybrid: o.hybrid };
     if (o.hybrid !== false && !o.verbose && o.format === 'text') return print(formatHybridHitsCompact(contextHybrid(cwd(), task, opts)));
     const hits = context(cwd(), task, opts);
@@ -193,9 +236,13 @@ program.command('doctor').action(() => {
 program.command('log').option('-n, --limit <n>', 'max entries', parseLimit, 10).action((o: { limit: number }) => {
   const r = log(cwd(), o.limit);
   if (r.source === 'git') {
+    if (!r.committed.length && !r.uncommitted.length) return print('No git history for .recall/ yet.');
     for (const c of r.committed) print(`  ${c.hash}  ${c.date}  ${c.subject}`);
     for (const u of r.uncommitted) print(`  ${u}`);
-  } else for (const l of r.changelog) print(`  ${l}`);
+  } else {
+    if (!r.changelog.length) return print('No changelog entries yet.');
+    for (const l of r.changelog) print(`  ${l}`);
+  }
 });
 
 program.command('map').option('--profile <tier>').action((o: { profile?: string }) => print(`Project map generated: ${map(cwd(), parseProfile(o.profile))}`));
@@ -246,4 +293,6 @@ try {
     console.error(`recall: unexpected error: ${(err as Error).message}`);
   }
   process.exitCode = 1;
+} finally {
+  closeSharedSqliteStore();
 }

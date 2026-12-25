@@ -38,6 +38,8 @@ export const memoryMetaSchema = z.object({
   expiresAt: dateString.optional(),
   version: z.number().int().positive().default(1),
   supersededBy: z.string().optional(),
+  extends: z.array(z.string()).default([]),
+  derivesFrom: z.array(z.string()).default([]),
   deprecated: z.boolean().default(false),
   deprecatedReason: z.string().optional(),
 });
@@ -55,6 +57,9 @@ export const PROFILE_BUDGETS: Record<ProfileTier, number> = {
 export const WRITE_MODES = ['auto', 'review'] as const;
 export type WriteMode = (typeof WRITE_MODES)[number];
 
+export const INJECTION_MODES = ['direct', 'advisory'] as const;
+export type InjectionMode = (typeof INJECTION_MODES)[number];
+
 export const configSchema = z.object({
   version: z.literal(1),
   agentFile: z.string().min(1).default('AGENTS.md'),
@@ -62,6 +67,7 @@ export const configSchema = z.object({
   retentionDays: z.number().int().positive().default(14),
   maxLogEntries: z.number().int().positive().default(50),
   injectionBudgetTokens: z.number().int().positive().max(4000).default(550),
+  injectionMode: z.enum(INJECTION_MODES).default('direct'),
   /** `auto`: agent memory writes are active immediately. `review`: they land as `proposed` for human approval. */
   writes: z.enum(WRITE_MODES).default('auto'),
   hybridRetrieval: z.boolean().default(true),

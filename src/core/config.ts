@@ -15,6 +15,7 @@ export function defaultConfig(): RecallConfig {
     retentionDays: 14,
     maxLogEntries: 50,
     injectionBudgetTokens: 550,
+    injectionMode: 'direct',
     writes: 'auto',
     hybridRetrieval: true,
   };

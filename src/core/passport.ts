@@ -225,10 +225,26 @@ export function buildPassportMarkdown(identity: ProjectIdentity, files: FileLand
 
   const inv: string[] = [];
   const seenInv = new Set<string>();
+  const seenTokens: Array<Set<string>> = [];
+  const invStop = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'must', 'should', 'remain', 'keep', 'are', 'not', 'via', 'all', 'use']);
+  const invTokenSet = (s: string): Set<string> =>
+    new Set(s.replace(/^[a-z0-9 _-]+:\s*/i, '').toLowerCase().split(/[^a-z0-9.]+/).filter((t) => t.length >= 3 && !invStop.has(t)));
   const pushInv = (line: string): void => {
-    const key = line.replace(/^-\s+/, '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const body = line.replace(/^-\s+/, '').trim().replace(/\s+/g, ' ');
+    const key = body.toLowerCase();
     const prefix = key.slice(0, 64);
     if (!key || seenInv.has(prefix)) return;
+    const tokens = invTokenSet(body);
+    if (tokens.size >= 4) {
+      const isNearDup = seenTokens.some((prev) => {
+        let inter = 0;
+        for (const t of tokens) if (prev.has(t)) inter++;
+        const union = tokens.size + prev.size - inter;
+        return union > 0 && inter / union >= 0.55;
+      });
+      if (isNearDup) return;
+      seenTokens.push(tokens);
+    }
     seenInv.add(prefix);
     inv.push(line);
   };

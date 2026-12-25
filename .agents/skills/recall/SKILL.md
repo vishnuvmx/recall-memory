@@ -1,26 +1,37 @@
 ---
 name: recall
-description: Project memory lookups (context, where) and recording learnings.
+description: >-
+  Local-first project memory lookups (context, where) and recording durable
+  architectural decisions, conventions, bugfixes, and lessons in .recall/.
 ---
 
 <!-- recall:begin -->
 # Recall
 
-Project memory lives in `.recall/` as plain Markdown + local SQLite FTS5/vector cache. Use it so you never cold-scan the repository or forget architectural decisions across models and sessions.
+Project memory lives in `.recall/` as plain Markdown plus a local SQLite FTS5
+cache. Zero network calls, zero MCP schema overhead.
 
-## Look things up (zero cold-run analysis)
-- **New chat / unfamiliar repo**: read `.recall/PASSPORT.md` once (~400 tokens). It holds the non-volatile tech stack, verified commands, module exports, and active invariants.
-- **Specific topic / bug history**: `recall context "<topic>"` (hybrid BM25 + dense vector search, capped at ~400 tokens).
-- **Exact symbol or file location**: `recall where <symbol-or-path>` (live MTime-cached `file:line` jump targets).
-- **Continuing unfinished work**: read `.recall/CURRENT_STATE.md` (history of the previous chat/session, not an automatic to-do list).
+## Look things up
+- **New chat / unfamiliar repo**: `SessionStart` injects a compact snapshot; read `.recall/PASSPORT.md` only when you need the full blueprint and module exports.
+- **Past decisions / bug history**: run `recall context "<topic>"` (identifier + FTS5 BM25 + corpus co-occurrence search, hard-capped at 400 tokens) or `recall context --file <path>` for memories tied to a specific file.
+- **Exact symbol or file location**: run `recall where <symbol-or-path>` (live mtime/ctime-cached `file:line` jump targets).
+- **Continuing unfinished work**: read `.recall/CURRENT_STATE.md` (historical context from the previous session, not an automatic to-do list).
 
-## Record non-volatile knowledge for all AI models
+## Record and maintain durable knowledge
 - `recall remember "<text>" -t "<title>" --type <decision|convention|lesson|bugfix|failed_approach>`
-- Save durable truths: architectural decisions, non-obvious invariants, root causes, and rejected dead ends.
-- Similar titles update existing memories in place and automatically refresh `.recall/PASSPORT.md`.
+- `recall supersede <oldId> <newId> [--reason "..."]` — replace an outdated decision while preserving lineage.
+- `recall deprecate <id> --reason "..."` — archive a retired memory with a reason.
+- `recall history <id>` — inspect supersession, `extends`, and `derivesFrom` links.
+- If a memory conflicts with live source code, trust live code and supersede or deprecate the stale memory.
 - Never store secrets or credentials (automatically rejected).
 
+## Utilities
+- `recall init` — initialize `.recall/` in the current repository.
+- `recall review` — inspect, approve, or archive proposed memories.
+- `recall doctor` — check config, index, stale file refs, and hooks.
+- `recall cost` — inspect always-on and on-demand footprint.
+
 ## Don't
-- Don't crawl directories or cold-read 15+ files when `.recall/PASSPORT.md` and `recall where` already map the codebase.
-- Don't manually checkpoint at turn end; lifecycle hooks (`recall checkpoint --hook`) capture chats and sync incrementally.
+- Don't crawl directories or cold-read 15+ files when `PASSPORT.md` and `recall where` already map the codebase.
+- Don't manually checkpoint at turn end; lifecycle hooks (`SessionStart` / `Stop`) handle local sync automatically.
 <!-- recall:end -->
